@@ -15,6 +15,13 @@ All notable changes to this project will be documented in this file.
 
 
 
+
+## [v0.1.14] - 2026-12-06
+
+### 🔧 Maintenance
+
+- consolidate dependabot dependency updates (#65) ([ef71349](https://github.com/Dev-kitx/vscode-npm-play/commit/ef71349aeb3a42818ae6589e49667133e67861f1)) by @aakashbasa
+
 ## [v0.1.13] - 2026-09-07
 
 _No notable changes._
