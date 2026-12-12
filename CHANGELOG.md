@@ -8,6 +8,7 @@ All notable changes to this project will be documented in this file.
 - Added `npmPlay.gutterIcon` for native, clickable run controls on pinned or all scripts, with matching entries and results in VS Code's Testing view.
 - Fixed script status and duration tracking when multiple scripts share a terminal.
 - Replace developer branding in command and Settings labels while keeping npm-play source labels, attribution, and existing IDs.
+- Toggle favorites from the package.json context menu. The line-number menu offers the action only on script lines.
 
 
 

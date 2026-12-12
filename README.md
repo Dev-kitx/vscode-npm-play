@@ -76,12 +76,18 @@ Click any entry to **re-run** the script instantly.
 
 Pin your most-used scripts so they always appear at the top of the launcher.
 
-Open the Command Palette and run: **Package Scripts: Pin / Unpin Script**
+Open the Command Palette and run **Package Scripts: Pin / Unpin Script**, or right-click
+a script's **line number** in the active `package.json` and choose **npm-play: toggle favorite**.
+The line-number menu offers this action only on lines with a single script key. VS Code
+doesn't expose the clicked line when building the text context menu, so the text menu
+shows the action throughout `package.json` but only toggles a favorite on a script line.
+The text menu does nothing with multiple cursors or a selection spanning several lines.
 
 - `⭐` marks currently pinned scripts
 - `☆` marks unpinned scripts
 - Pinned scripts appear in a dedicated **Pinned** section at the top of the launcher
-- Pins are saved per workspace
+- Pins are saved per workspace by package folder and script name, so reordering or moving a
+  script within the file does not unpin it.
 
 ---
 

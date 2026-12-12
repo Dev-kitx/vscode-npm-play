@@ -46,11 +46,37 @@
                 "title": "Pin / Unpin Script"
             },
             {
+                "command": "npmPlay.toggleFavorite",
+                "title": "npm-play: toggle favorite"
+            },
+            {
                 "command": "npmPlay.rerunFromHistory",
                 "category": "Package Scripts",
                 "title": "Re-run Script from History"
             }
         ],
+        "menus": {
+            "editor/context": [
+                {
+                    "command": "npmPlay.toggleFavorite",
+                    "when": "resourceFilename == package.json",
+                    "group": "npmPlay"
+                }
+            ],
+            "editor/lineNumber/context": [
+                {
+                    "command": "npmPlay.toggleFavorite",
+                    "when": "resourceFilename == package.json && resource in npmPlay.favoriteManifest && editorLineNumber in npmPlay.favoriteScriptLines",
+                    "group": "npmPlay"
+                }
+            ],
+            "commandPalette": [
+                {
+                    "command": "npmPlay.toggleFavorite",
+                    "when": "false"
+                }
+            ]
+        },
         "configuration": {
             "title": "Package Scripts",
             "properties": {

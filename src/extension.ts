@@ -4,6 +4,7 @@ import * as path from "path";
 import { getScriptLocations } from "./scriptLocations";
 import { scriptRange } from "./scriptEditor";
 import { ScriptGutter, type RunResult } from "./scriptGutter";
+import { registerScriptFavoriteMenu } from "./scriptFavoriteMenu";
 
 type PackageJson = { name?: string; scripts?: Record<string, string> };
 
@@ -699,6 +700,17 @@ async function runLauncher(context: vscode.ExtensionContext, runner: ScriptRunne
   await runner.runScript(pick.data);
 }
 
+async function toggleFavorite(context: vscode.ExtensionContext, cwd: string, scriptName: string): Promise<void> {
+  const pinned = loadPinnedSet(context);
+  const key = makeScriptKey(cwd, scriptName);
+  const wasPinned = pinned.delete(key);
+  if (!wasPinned) pinned.add(key);
+  await savePinnedSet(context, pinned);
+  void vscode.window.showInformationMessage(
+    wasPinned ? `npm-play: Unpinned "${scriptName}"` : `npm-play: Pinned "${scriptName}" ⭐`
+  );
+}
+
 async function togglePin(context: vscode.ExtensionContext): Promise<boolean> {
   const files = await vscode.workspace.findFiles(
     "**/package.json",
@@ -708,7 +720,7 @@ async function togglePin(context: vscode.ExtensionContext): Promise<boolean> {
 
   const pinned = loadPinnedSet(context);
 
-  type PinItem = vscode.QuickPickItem & { key: ScriptKey; data: ScriptLensData };
+  type PinItem = vscode.QuickPickItem & { data: ScriptLensData };
   const items: PinItem[] = [];
 
   for (const uri of files) {
@@ -724,7 +736,6 @@ async function togglePin(context: vscode.ExtensionContext): Promise<boolean> {
         label: `${pinned.has(key) ? "⭐" : "☆"}  ${name}`,
         description: vscode.workspace.asRelativePath(uri),
         detail: cmd,
-        key,
         data: { fileUri: uri.toString(), cwd, scriptName: name, scriptCmd: cmd }
       });
     }
@@ -743,15 +754,7 @@ async function togglePin(context: vscode.ExtensionContext): Promise<boolean> {
 
   if (!pick) return false;
 
-  if (pinned.has(pick.key)) {
-    pinned.delete(pick.key);
-    vscode.window.showInformationMessage(`npm-play: Unpinned "${pick.data.scriptName}"`);
-  } else {
-    pinned.add(pick.key);
-    vscode.window.showInformationMessage(`npm-play: Pinned "${pick.data.scriptName}" ⭐`);
-  }
-
-  await savePinnedSet(context, pinned);
+  await toggleFavorite(context, pick.data.cwd, pick.data.scriptName);
   return true;
 }
 
@@ -789,7 +792,10 @@ export function activate(context: vscode.ExtensionContext) {
       false, { token, started }
     )
   );
-  context.subscriptions.push(runner, gutter);
+  context.subscriptions.push(runner, gutter, ...registerScriptFavoriteMenu(async (uri, name) => {
+    await toggleFavorite(context, path.dirname(uri.fsPath), name);
+    gutter.requestRefresh();
+  }));
 
   context.subscriptions.push(
     vscode.commands.registerCommand(

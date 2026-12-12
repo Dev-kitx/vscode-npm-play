@@ -138,11 +138,14 @@ vi.mock("vscode", () => {
       })),
       onDidChangeConfiguration: vi.fn(() => ({ dispose: vi.fn() })),
       onDidChangeWorkspaceFolders: vi.fn(() => ({ dispose: vi.fn() })),
+      onDidChangeTextDocument: vi.fn(() => ({ dispose: vi.fn() })),
       findFiles: vi.fn(async () => []),
       fs: { readFile: vi.fn() },
       asRelativePath: vi.fn((u: any) => u.fsPath ?? String(u)),
     },
     window: {
+      activeTextEditor: undefined,
+      onDidChangeActiveTextEditor: vi.fn(() => ({ dispose: vi.fn() })),
       showWarningMessage: vi.fn(async () => "Cancel"),
       showInformationMessage: vi.fn(async () => undefined),
       showQuickPick: vi.fn(async () => undefined),
@@ -168,6 +171,7 @@ vi.mock("vscode", () => {
     },
     commands: {
       registerCommand: vi.fn(() => ({ dispose: () => {} })),
+      executeCommand: vi.fn(async () => undefined),
     },
     StatusBarAlignment: { Left: 1 },
   };
@@ -622,6 +626,95 @@ describe("npm-play package scripts - unit tests", () => {
         setMode("off");
         expect(labels()).toEqual([]);
       } finally {
+        context.subscriptions.forEach((subscription) => subscription.dispose());
+      }
+    });
+
+    it("toggles the same favorite after its script moves to a different line", async () => {
+      const context = mockContext();
+      const { items } = mockTestingController();
+      (vscode as any).__setConfig("npmPlay.enableStatusBar", false);
+      (vscode as any).__setConfig("npmPlay.gutterIcon", "favorites");
+      vi.mocked(vscode.workspace.findFiles).mockResolvedValue([packageUri]);
+      let text = packageJson;
+      vi.mocked(vscode.workspace.fs.readFile).mockImplementation(async () => Buffer.from(text));
+      const document = { uri: packageUri, getText: () => text } as vscode.TextDocument;
+      Object.assign(vscode.window, { activeTextEditor: { document } });
+      activate(context);
+      try {
+        const execute = vi.mocked(vscode.commands.executeCommand);
+        const linesPublished = () => execute.mock.calls
+          .filter(([, key]) => key === "npmPlay.favoriteScriptLines").at(-1)?.[2];
+        const toggle = vi.mocked(vscode.commands.registerCommand).mock.calls
+          .find(([name]) => name === "npmPlay.toggleFavorite")![1];
+        expect(linesPublished()).toEqual([3, 4, 5]);
+        expect(execute).toHaveBeenCalledWith("setContext", "npmPlay.favoriteManifest", [packageUri.toString()]);
+
+        await toggle({ uri: packageUri, lineNumber: 2 }); // scripts object, not a script
+        await toggle({ uri: vscode.Uri.file("/other/package.json"), lineNumber: 4 });
+        expect(__test__.loadPinnedSet(context).size).toBe(0);
+
+        await toggle({ uri: packageUri, lineNumber: 4 });
+        expect(__test__.loadPinnedSet(context)).toEqual(new Set(["/repo::test"]));
+        await vi.waitFor(() => expect([...items.values()].map(({ label }) => label)).toEqual(["test"]));
+        expect(vscode.window.showQuickPick).not.toHaveBeenCalled();
+
+        const [changeDocument] = vi.mocked(vscode.workspace.onDidChangeTextDocument).mock.lastCall!;
+        text = text.replace('\n    "test"', '\n\n    "test"');
+        changeDocument({ document, contentChanges: [{}] } as any);
+        expect(linesPublished()).toEqual([3, 5, 6]);
+        await toggle({ uri: packageUri, lineNumber: 4 });
+        expect(__test__.loadPinnedSet(context)).toEqual(new Set(["/repo::test"]));
+        await toggle({ uri: packageUri, lineNumber: 5 });
+        expect(__test__.loadPinnedSet(context).size).toBe(0);
+        await vi.waitFor(() => expect(items.size).toBe(0));
+
+        text = '{"scripts":{"build":"tsc","test":"vitest"}}';
+        changeDocument({ document, contentChanges: [{}] } as any);
+        expect(linesPublished()).toEqual([]);
+        await toggle({ uri: packageUri, lineNumber: 1 });
+        expect(__test__.loadPinnedSet(context).size).toBe(0);
+
+        const [changeEditor] = vi.mocked(vscode.window.onDidChangeActiveTextEditor).mock.lastCall!;
+        changeEditor({ document: { uri: vscode.Uri.file("/repo/other.json"), getText: () => packageJson } } as any);
+        expect(linesPublished()).toEqual([]);
+        expect(execute).toHaveBeenLastCalledWith("setContext", "npmPlay.favoriteManifest", []);
+      } finally {
+        Object.assign(vscode.window, { activeTextEditor: undefined });
+        context.subscriptions.forEach((subscription) => subscription.dispose());
+      }
+    });
+
+    it("only lets the text menu toggle an unambiguous script in the clicked manifest", async () => {
+      const context = mockContext();
+      const document = { uri: packageUri, getText: () => packageJson };
+      const placeCursor = (start: number, end = start, count = 1) => {
+        const selection = { start: { line: start }, end: { line: end }, active: { line: end } };
+        Object.assign(vscode.window, {
+          activeTextEditor: { document, selection, selections: Array(count).fill(selection) }
+        });
+      };
+      (vscode as any).__setConfig("npmPlay.enableStatusBar", false);
+      placeCursor(1); // The "scripts" section key, not a script.
+      activate(context);
+      try {
+        const toggle = vi.mocked(vscode.commands.registerCommand).mock.calls
+          .find(([name]) => name === "npmPlay.toggleFavorite")![1];
+        await toggle(packageUri);
+        placeCursor(1, 2);
+        await toggle(packageUri);
+        placeCursor(2, 2, 2);
+        await toggle(packageUri);
+        placeCursor(2);
+        await toggle(vscode.Uri.file("/other/package.json"));
+        expect(__test__.loadPinnedSet(context).size).toBe(0);
+
+        await toggle(packageUri);
+        expect(__test__.loadPinnedSet(context)).toEqual(new Set(["/repo::build"]));
+        await toggle(packageUri);
+        expect(__test__.loadPinnedSet(context).size).toBe(0);
+      } finally {
+        Object.assign(vscode.window, { activeTextEditor: undefined });
         context.subscriptions.forEach((subscription) => subscription.dispose());
       }
     });
