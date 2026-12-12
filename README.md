@@ -17,8 +17,20 @@ Think of it as **npm scripts, but actually pleasant**.
 
 ### ▶ Run scripts inline (CodeLens)
 
-Every script in `package.json` gets a **▶ Run** button above it — no terminal typing, no
-argument prompts. Just click and go.
+By default, every script in `package.json` gets a **▶ Run** button above it — no terminal
+typing, no argument prompts. Set `npmPlay.codeLens` to `"hide"` to remove the Run, status
+badge, and optional Debug CodeLens. Hover over the script key to see status and duration
+even with CodeLens hidden.
+
+### ▶ Run scripts from the gutter
+
+Set `npmPlay.gutterIcon` to `"favorites"` for pinned scripts, or `"all"` for every script.
+These are native VS Code Testing controls: `testing.gutterEnabled` must be `true` for the
+icons to appear, and the same scripts appear in the **Testing** sidebar. Clicking an icon
+runs the script through npm-play, with the same terminal, confirmation prompts, and history.
+**Run All Tests** can also run the listed scripts, so enable only the scripts you want in
+that list. Settings and pin changes take effect without reloading. Save `package.json` to
+update the gutter locations.
 
 ---
 
@@ -146,6 +158,8 @@ Or edit `.vscode/settings.json` directly.
 ```json
 {
   "npmPlay.packageManager": "auto",
+  "npmPlay.codeLens": "show",
+  "npmPlay.gutterIcon": "off",
   "npmPlay.showDebugLens": false,
   "npmPlay.enableStatusBar": true,
   "npmPlay.statusBarText": "npm-play ▶",
@@ -160,7 +174,9 @@ Or edit `.vscode/settings.json` directly.
 | Setting | Default | Description |
 |---------|---------|-------------|
 | `npmPlay.packageManager` | `"auto"` | `auto`, `npm`, `yarn`, or `pnpm` |
-| `npmPlay.showDebugLens` | `false` | Show 🐞 Debug CodeLens next to scripts |
+| `npmPlay.codeLens` | `"show"` | `show` or `hide` npm-play's Run, status, and Debug CodeLens. Status remains available on hover. |
+| `npmPlay.gutterIcon` | `"off"` | `off`, `favorites` (pinned scripts), or `all`. Enabled scripts appear in Testing; icons require `testing.gutterEnabled`. |
+| `npmPlay.showDebugLens` | `false` | Show 🐞 Debug CodeLens when `npmPlay.codeLens` is `"show"`. |
 | `npmPlay.enableStatusBar` | `true` | Show the status bar launcher |
 | `npmPlay.statusBarText` | `"npm-play ▶"` | Customize the status bar label |
 | `npmPlay.dangerConfirm` | `true` | Ask before running destructive scripts |
@@ -203,3 +219,40 @@ npm run typecheck    # TypeScript check without emit
 > [!NOTE]
 > Bundled with esbuild, tested with Vitest. Reload the Extension Host after rebuilding
 > (`Developer: Restart Extension Host` in the Command Palette).
+
+### Manually verify CodeLens and gutter options
+
+1. Run `npm install` and `npm run bundle`, then press **F5** (**Run Extension**).
+   In the Extension Development Host, open a trusted sample folder with this `package.json`:
+
+   ```json
+   {
+     "name": "npm-play-demo",
+     "scripts": {
+       "hello": "node -p \"'hello'\"",
+       "fail": "node -e \"process.exit(1)\"",
+       "clean:demo": "echo Nothing is deleted"
+     }
+   }
+   ```
+
+2. Open the file, set `testing.gutterEnabled` and `npmPlay.showDebugLens` to `true`, and
+   use **Devkitx: Pin / Unpin Script** to pin only `hello`.
+3. Change the following pairs in Settings without restarting. The Testing sidebar should
+   list exactly the scripts with gutter icons.
+
+   | `npmPlay.codeLens` | `npmPlay.gutterIcon` | npm-play CodeLens | Gutter icons |
+   | --- | --- | --- | --- |
+   | `show` | `off` | Run and Debug above each script | None |
+   | `show` | `favorites` | Run and Debug above each script | `hello` only |
+   | `show` | `all` | Run and Debug above each script | All three scripts |
+   | `hide` | `off` | None | None |
+   | `hide` | `favorites` | None | `hello` only |
+   | `hide` | `all` | None | All three scripts |
+
+4. With `hide` and `all`, click `hello` and `fail` in the gutter. Verify terminal output,
+   pass/fail results in Testing, Script History entries, and status/duration when hovering
+   over each script key. Click `clean:demo` and decline the confirmation; Testing should
+   show it as skipped. In `favorites`, unpin and re-pin `hello` and verify its icon and
+   Testing entry disappear and return. Save changes that move or remove a script key and
+   check that its icon moves or disappears.
