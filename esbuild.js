@@ -1,6 +1,5 @@
 // esbuild.js
 const esbuild = require("esbuild");
-const path = require("path");
 
 const isWatch = process.argv.includes("--watch");
 
@@ -8,6 +7,8 @@ const common = {
   entryPoints: ["src/extension.ts"],
   bundle: true,
   platform: "node",
+  // Bundle jsonc-parser's ESM entry: its UMD factory hides relative requires from esbuild.
+  mainFields: ["module", "main"],
   format: "cjs",
   target: "node22",
   outfile: "dist/extension.js",
@@ -27,7 +28,11 @@ async function main() {
   }
 }
 
-main().catch((e) => {
-  console.error(e);
-  process.exit(1);
-});
+if (require.main === module) {
+  main().catch((e) => {
+    console.error(e);
+    process.exit(1);
+  });
+}
+
+module.exports = common;
