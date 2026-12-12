@@ -217,7 +217,7 @@ function makeTask(
     definition,
     wsFolder ?? vscode.TaskScope.Workspace,
     label,
-    "Devkitx Script Runner",
+    "Package Script Runner",
     exec
   );
 
@@ -557,9 +557,12 @@ class ScriptRunner implements vscode.Disposable {
     const key = makeScriptKey(cwd, scriptName);
     if (options?.token.isCancellationRequested || this.pending.has(key)) return { exitCode: -1 };
 
-    const perScriptTerminal = vscode.workspace.getConfiguration().get<boolean>("npmPlay.terminalPerScript", true);
+    const config = vscode.workspace.getConfiguration();
+    const perScriptTerminal = config.get<boolean>("npmPlay.terminalPerScript", true);
     const cmdLine = debug ? buildDebugCommand(pm, scriptName) : buildRunCommand(pm, scriptName);
-    const label = perScriptTerminal ? `npm-play: ${scriptName} (${path.basename(cwd)})` : "npm-play Scripts";
+    const label = perScriptTerminal
+      ? `npm-play: ${scriptName} (${path.basename(cwd)})`
+      : config.get<string>("npmPlay.terminalName", "npm-play Scripts");
     const task = makeTask(cwd, label, cmdLine, perScriptTerminal, scriptName);
 
     const map = loadStatsMap(this.context);
@@ -837,6 +840,7 @@ export function activate(context: vscode.ExtensionContext) {
       .getConfiguration()
       .get<string>("npmPlay.statusBarText", "npm-play ▶");
 
+    item.name = "Package Script Launcher";
     item.text = statusText;
     item.tooltip = "npm-play: Script Launcher";
     item.command = "npmPlay.launcher";

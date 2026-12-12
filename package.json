@@ -27,27 +27,32 @@
         "commands": [
             {
                 "command": "npmPlay.runScript",
-                "title": "Devkitx: Run package.json Script"
+                "category": "Package Scripts",
+                "title": "Run Script"
             },
             {
                 "command": "npmPlay.runScriptDebug",
-                "title": "Devkitx: Debug package.json Script"
+                "category": "Package Scripts",
+                "title": "Debug Script"
             },
             {
                 "command": "npmPlay.launcher",
-                "title": "Devkitx: Script Launcher"
+                "category": "Package Scripts",
+                "title": "Open Launcher"
             },
             {
                 "command": "npmPlay.togglePin",
-                "title": "Devkitx: Pin / Unpin Script"
+                "category": "Package Scripts",
+                "title": "Pin / Unpin Script"
             },
             {
                 "command": "npmPlay.rerunFromHistory",
-                "title": "Devkitx: Re-run Script from History"
+                "category": "Package Scripts",
+                "title": "Re-run Script from History"
             }
         ],
         "configuration": {
-            "title": "Devkitx Script Runner",
+            "title": "Package Scripts",
             "properties": {
                 "npmPlay.packageManager": {
                     "type": "string",
@@ -88,13 +93,13 @@
                 },
                 "npmPlay.terminalName": {
                     "type": "string",
-                    "default": "Devkitx Scripts",
-                    "description": "Name of the integrated terminal used to run scripts."
+                    "default": "npm-play Scripts",
+                    "description": "Task label in shared-terminal mode. Dedicated tasks use the script and package folder names."
                 },
                 "npmPlay.enableStatusBar": {
                     "type": "boolean",
                     "default": true,
-                    "description": "Show Devkitx ▶ status bar launcher."
+                    "description": "Show the package script launcher in the status bar."
                 },
                 "npmPlay.dangerConfirm": {
                     "type": "boolean",

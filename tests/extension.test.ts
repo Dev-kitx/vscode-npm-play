@@ -151,6 +151,7 @@ vi.mock("vscode", () => {
         tooltip: "",
         command: "",
         show: vi.fn(),
+        dispose: vi.fn(),
       })),
       registerTreeDataProvider: vi.fn(() => ({ dispose: () => {} })),
     },
@@ -186,7 +187,7 @@ import { activate, __test__ } from "../src/extension";
 import { getScriptLocations } from "../src/scriptLocations";
 import { filterGutterScripts, ScriptGutter } from "../src/scriptGutter";
 
-describe("npm-play / Devkitx Script Runner - unit tests", () => {
+describe("npm-play package scripts - unit tests", () => {
   beforeEach(() => {
     (vscode as any).__clearConfig?.();
     vi.clearAllMocks();
@@ -540,6 +541,22 @@ describe("npm-play / Devkitx Script Runner - unit tests", () => {
       } as any;
     }
 
+    it("identifies npm-play as the source of the status bar launcher", () => {
+      const context = mockContext();
+      activate(context);
+      try {
+        const item = vi.mocked(vscode.window.createStatusBarItem).mock.results[0].value;
+        expect(item).toMatchObject({
+          name: "Package Script Launcher",
+          text: "npm-play ▶",
+          command: "npmPlay.launcher"
+        });
+        expect(item.show).toHaveBeenCalledOnce();
+      } finally {
+        context.subscriptions.forEach((subscription) => subscription.dispose());
+      }
+    });
+
     it.each([
       ["off", []],
       ["favorites", ["test"]],
@@ -580,6 +597,7 @@ describe("npm-play / Devkitx Script Runner - unit tests", () => {
         setMode("favorites");
         await toggleTest();
         await vi.waitFor(() => expect(labels()).toEqual(["test"]));
+        expect(vscode.tests.createTestController).toHaveBeenCalledWith("npm-play", "npm-play Scripts");
         const [testItem] = items.values();
         expect(testItem.uri).toBe(packageUri);
         expect(testItem.range.start).toEqual(new vscode.Position(3, 4));
@@ -646,6 +664,7 @@ describe("npm-play / Devkitx Script Runner - unit tests", () => {
         const runTask = (exitCode: number) => async (task: vscode.Task) => {
           const execution = { task, terminate: vi.fn() };
           expect(task.name).toBe("npm-play Scripts");
+          expect(task.source).toBe("Package Script Runner");
           expect(task.presentationOptions.panel).toBe(vscode.TaskPanelKind.Shared);
           startProcess({ execution, processId: 1 });
           endProcess({ execution, exitCode });
@@ -671,8 +690,10 @@ describe("npm-play / Devkitx Script Runner - unit tests", () => {
         });
 
         vi.mocked(fs.readFileSync).mockReturnValueOnce(packageJson);
+        (vscode as any).__setConfig("npmPlay.terminalName", "Shared Build Scripts");
         const terminate = vi.fn();
         vi.mocked(vscode.tasks.executeTask).mockImplementationOnce(async (task) => {
+          expect(task.name).toBe("Shared Build Scripts");
           const execution = { task, terminate };
           terminate.mockImplementation(() => endTask({ execution }));
           startProcess({ execution, processId: 1 });

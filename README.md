@@ -11,6 +11,9 @@
 
 Think of it as **npm scripts, but actually pleasant**.
 
+Originally developed by [@aakashbasa](https://github.com/aakashbasa) and published by
+[Dev-kitx](https://github.com/Dev-kitx).
+
 ---
 
 ## ✨ Features
@@ -73,7 +76,7 @@ Click any entry to **re-run** the script instantly.
 
 Pin your most-used scripts so they always appear at the top of the launcher.
 
-Open the Command Palette and run: **Devkitx: Pin / Unpin Script**
+Open the Command Palette and run: **Package Scripts: Pin / Unpin Script**
 
 - `⭐` marks currently pinned scripts
 - `☆` marks unpinned scripts
@@ -86,7 +89,7 @@ Open the Command Palette and run: **Devkitx: Pin / Unpin Script**
 
 Search and run scripts across your entire workspace from a single quick-pick.
 
-Open the Command Palette and run: **Devkitx: Script Launcher**
+Open the Command Palette and run: **Package Scripts: Open Launcher**
 
 - Scripts are **grouped by package** with separators showing the package name
 - Pinned scripts float to the top in their own section
@@ -152,8 +155,7 @@ which one it picked.
 
 All settings are optional. Defaults work out of the box.
 
-Open: **Settings → Extensions → Devkitx Script Runner**  
-Or edit `.vscode/settings.json` directly.
+Open **Settings → Extensions → Package Scripts**, or edit `.vscode/settings.json` directly.
 
 ```json
 {
@@ -165,6 +167,7 @@ Or edit `.vscode/settings.json` directly.
   "npmPlay.statusBarText": "npm-play ▶",
   "npmPlay.dangerConfirm": true,
   "npmPlay.terminalPerScript": true,
+  "npmPlay.terminalName": "npm-play Scripts",
   "npmPlay.notifyAfterMs": 0
 }
 ```
@@ -181,6 +184,7 @@ Or edit `.vscode/settings.json` directly.
 | `npmPlay.statusBarText` | `"npm-play ▶"` | Customize the status bar label |
 | `npmPlay.dangerConfirm` | `true` | Ask before running destructive scripts |
 | `npmPlay.terminalPerScript` | `true` | Use a dedicated terminal per script |
+| `npmPlay.terminalName` | `"npm-play Scripts"` | Task label when scripts share a terminal |
 | `npmPlay.notifyAfterMs` | `0` | Notify when a script takes longer than N ms (0 = off) |
 
 ---
@@ -237,7 +241,7 @@ npm run typecheck    # TypeScript check without emit
    ```
 
 2. Open the file, set `testing.gutterEnabled` and `npmPlay.showDebugLens` to `true`, and
-   use **Devkitx: Pin / Unpin Script** to pin only `hello`.
+   use **Package Scripts: Pin / Unpin Script** to pin only `hello`.
 3. Change the following pairs in Settings without restarting. The Testing sidebar should
    list exactly the scripts with gutter icons.
 
