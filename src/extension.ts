@@ -1,6 +1,7 @@
 import * as vscode from "vscode";
 import * as fs from "fs";
 import * as path from "path";
+import { getScriptLocations, type ScriptLocation } from "./scriptLocations";
 
 type PackageJson = { name?: string; scripts?: Record<string, string> };
 
@@ -246,7 +247,35 @@ async function confirmDanger(scriptName: string): Promise<boolean> {
   return pick === "Run";
 }
 
-class PackageJsonScriptsCodeLensProvider implements vscode.CodeLensProvider, vscode.Disposable {
+function codeLensesShown(): boolean {
+  return vscode.workspace.getConfiguration().get<string>("npmPlay.codeLens", "show") !== "hide";
+}
+
+function scriptRange({ line, column, keyLength }: ScriptLocation): vscode.Range {
+  return new vscode.Range(new vscode.Position(line, column), new vscode.Position(line, column + keyLength));
+}
+
+function scriptTooltip(name: string, cmd: string, st?: ScriptRunStatus): vscode.MarkdownString {
+  const result = st?.running ? "running"
+    : st?.lastExitCode === 0 ? "last: success"
+    : st?.lastExitCode === -1 ? "last: cancelled"
+    : typeof st?.lastExitCode === "number" ? `last: fail (${st.lastExitCode})`
+    : "last: unknown";
+  const tooltip = new vscode.MarkdownString([
+    `**${name}**`,
+    "",
+    `\`${cmd}\``,
+    "",
+    `**Status:** ${result}`,
+    `**Last run:** ${formatWhen(st?.lastRunAt)}`,
+    `**Run count:** ${st?.runCount ?? 0}`,
+    ...(typeof st?.lastDurationMs === "number" ? [`**Duration:** ${formatDuration(st.lastDurationMs)}`] : [])
+  ].join("\n"));
+  tooltip.isTrusted = false;
+  return tooltip;
+}
+
+class PackageJsonScriptsCodeLensProvider implements vscode.CodeLensProvider, vscode.HoverProvider, vscode.Disposable {
   private readonly _onDidChangeCodeLenses = new vscode.EventEmitter<void>();
   public readonly onDidChangeCodeLenses = this._onDidChangeCodeLenses.event;
   private readonly _watcher: vscode.FileSystemWatcher;
@@ -255,6 +284,7 @@ class PackageJsonScriptsCodeLensProvider implements vscode.CodeLensProvider, vsc
   constructor() {
     this._configListener = vscode.workspace.onDidChangeConfiguration((e) => {
       if (
+        e.affectsConfiguration("npmPlay.codeLens") ||
         e.affectsConfiguration("npmPlay.packageManager") ||
         e.affectsConfiguration("npmPlay.showDebugLens") ||
         e.affectsConfiguration("npmPlay.dangerConfirm") ||
@@ -280,7 +310,7 @@ class PackageJsonScriptsCodeLensProvider implements vscode.CodeLensProvider, vsc
     document: vscode.TextDocument,
     token: vscode.CancellationToken
   ): vscode.CodeLens[] {
-    if (token.isCancellationRequested) return [];
+    if (token.isCancellationRequested || !codeLensesShown()) return [];
 
     const filePath = document.uri.fsPath;
     const cwd = path.dirname(filePath);
@@ -293,7 +323,6 @@ class PackageJsonScriptsCodeLensProvider implements vscode.CodeLensProvider, vsc
       .getConfiguration()
       .get<boolean>("npmPlay.showDebugLens", false);
 
-    const text = document.getText();
     const lenses: vscode.CodeLens[] = [];
 
     // Status map (for badges + tooltips)
@@ -304,18 +333,12 @@ class PackageJsonScriptsCodeLensProvider implements vscode.CodeLensProvider, vsc
         )
       : {}) as Record<ScriptKey, ScriptRunStatus>;
 
-    for (const [name, cmd] of Object.entries(scripts)) {
-      const line = findScriptKeyLine(text, name);
-      const range =
-        line !== undefined
-          ? new vscode.Range(
-              new vscode.Position(line, 0),
-              new vscode.Position(line, 0)
-            )
-          : new vscode.Range(
-              new vscode.Position(0, 0),
-              new vscode.Position(0, 0)
-            );
+    for (const location of getScriptLocations(document.getText())) {
+      const { name } = location;
+      if (!Object.prototype.hasOwnProperty.call(scripts, name)) continue;
+      const cmd = scripts[name];
+      if (typeof cmd !== "string") continue;
+      const range = scriptRange(location);
 
       const key = makeScriptKey(cwd, name);
       const st = map[key];
@@ -335,35 +358,7 @@ class PackageJsonScriptsCodeLensProvider implements vscode.CodeLensProvider, vsc
           ? ` ${formatDuration(st.lastDurationMs)}`
           : "";
 
-      const runCount = st?.runCount ?? 0;
-      const lastRun = formatWhen(st?.lastRunAt);
-      const lastResult = st?.running
-        ? "running"
-        : st?.lastExitCode === 0
-        ? "last: success"
-        : st?.lastExitCode === -1
-        ? "last: cancelled"
-        : typeof st?.lastExitCode === "number"
-        ? `last: fail (${st.lastExitCode})`
-        : "last: unknown";
-
-      const tooltipLines = [
-        `**${name}**`,
-        "",
-        `\`${cmd}\``,
-        "",
-        `**Status:** ${lastResult}`,
-        `**Last run:** ${lastRun}`,
-        `**Run count:** ${runCount}`
-      ];
-      if (typeof st?.lastDurationMs === "number") {
-        tooltipLines.push(`**Duration:** ${formatDuration(st.lastDurationMs)}`);
-      }
-
-      const tooltip = new vscode.MarkdownString(
-        tooltipLines.filter(Boolean).join("\n")
-      );
-      tooltip.isTrusted = false;
+      const tooltip = scriptTooltip(name, cmd, st);
 
       const data: ScriptLensData = {
         fileUri: document.uri.toString(),
@@ -396,6 +391,19 @@ class PackageJsonScriptsCodeLensProvider implements vscode.CodeLensProvider, vsc
     }
 
     return lenses;
+  }
+
+  provideHover(document: vscode.TextDocument, position: vscode.Position, token: vscode.CancellationToken): vscode.Hover | undefined {
+    if (token.isCancellationRequested || codeLensesShown() || !this._context) return;
+    const location = getScriptLocations(document.getText()).find(({ line, column, keyLength }) =>
+      position.line === line && position.character >= column && position.character < column + keyLength
+    );
+    if (!location) return;
+
+    const { name, command } = location;
+    const key = makeScriptKey(path.dirname(document.uri.fsPath), name);
+    const status = loadStatsMap(this._context)[key];
+    return new vscode.Hover(scriptTooltip(name, command, status), scriptRange(location));
   }
 
   private _context?: vscode.ExtensionContext;
@@ -502,24 +510,6 @@ class ScriptHistoryProvider
         return new HistoryItem(cwd, scriptName, st);
       });
   }
-}
-
-// ---- Line finder ----
-
-function findScriptKeyLine(fileText: string, scriptName: string): number | undefined {
-  // Anchor search to after the "scripts" key to avoid false matches elsewhere in the file
-  const scriptsIdx = fileText.indexOf('"scripts"');
-  if (scriptsIdx < 0) return undefined;
-
-  const needle = `"${scriptName}"`;
-  const idx = fileText.indexOf(needle, scriptsIdx);
-  if (idx < 0) return undefined;
-
-  let line = 0;
-  for (let i = 0; i < idx; i++) {
-    if (fileText.charCodeAt(i) === 10) line++; // '\n'
-  }
-  return line;
 }
 
 // ---- Command handlers ----
@@ -708,11 +698,10 @@ export function activate(context: vscode.ExtensionContext) {
   provider.setContext(context);
   context.subscriptions.push(provider); // ensures watcher + listeners are disposed on deactivation
 
+  const packageJsonSelector = { language: "json", pattern: "**/package.json" };
   context.subscriptions.push(
-    vscode.languages.registerCodeLensProvider(
-      { language: "json", pattern: "**/package.json" },
-      provider
-    )
+    vscode.languages.registerCodeLensProvider(packageJsonSelector, provider),
+    vscode.languages.registerHoverProvider(packageJsonSelector, provider)
   );
 
   const historyProvider = new ScriptHistoryProvider();
@@ -871,7 +860,6 @@ export const __test__ = {
   formatDuration,
   buildRunCommand,
   buildDebugCommand,
-  findScriptKeyLine,
   makeTask,
   confirmDanger,
   PackageJsonScriptsCodeLensProvider,

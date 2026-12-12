@@ -59,6 +59,16 @@
                     "default": "auto",
                     "description": "Which package manager to use. 'auto' picks based on lock files."
                 },
+                "npmPlay.codeLens": {
+                    "type": "string",
+                    "enum": ["show", "hide"],
+                    "enumDescriptions": [
+                        "Show inline Run, status, and optional Debug CodeLens.",
+                        "Hide all npm-play CodeLens. Run status remains available on hover."
+                    ],
+                    "default": "show",
+                    "description": "Control npm-play CodeLens above package.json scripts."
+                },
                 "npmPlay.showDebugLens": {
                     "type": "boolean",
                     "default": false,
@@ -117,6 +127,7 @@
         "@types/vscode": "^1.146.0",
         "@vitest/coverage-v8": "^5.1.2",
         "esbuild": "^0.28.2",
+        "jsonc-parser": "^3.3.1",
         "typescript": "^7.0.2",
         "vitest": "^5.1.2"
     },

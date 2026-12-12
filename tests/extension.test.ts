@@ -29,6 +29,9 @@ vi.mock("vscode", () => {
   class CodeLens {
     constructor(public range: Range, public command?: any) {}
   }
+  class Hover {
+    constructor(public contents: MarkdownString, public range: Range) {}
+  }
   class EventEmitter<T> {
     private _listeners: Array<(e: T) => void> = [];
     event = (listener: (e: T) => void) => {
@@ -86,6 +89,7 @@ vi.mock("vscode", () => {
     Position,
     Range,
     CodeLens,
+    Hover,
     EventEmitter,
     ShellExecution,
     Task,
@@ -113,7 +117,7 @@ vi.mock("vscode", () => {
         onDidDelete: vi.fn(),
         dispose: vi.fn(),
       })),
-      onDidChangeConfiguration: vi.fn(),
+      onDidChangeConfiguration: vi.fn(() => ({ dispose: vi.fn() })),
       findFiles: vi.fn(async () => []),
       asRelativePath: vi.fn((u: any) => u.fsPath ?? String(u)),
     },
@@ -155,6 +159,7 @@ vi.mock("vscode", () => {
 import * as fs from "fs";
 import * as vscode from "vscode";
 import { __test__ } from "../src/extension";
+import { getScriptLocations } from "../src/scriptLocations";
 
 describe("npm-play / Devkitx Script Runner - unit tests", () => {
   beforeEach(() => {
@@ -309,7 +314,7 @@ describe("npm-play / Devkitx Script Runner - unit tests", () => {
     });
   });
 
-  describe("findScriptKeyLine", () => {
+  describe("getScriptLocations", () => {
     it("returns correct line for script key", () => {
       const txt = [
         "{",
@@ -320,9 +325,24 @@ describe("npm-play / Devkitx Script Runner - unit tests", () => {
         "}",
       ].join("\n");
 
-      expect(__test__.findScriptKeyLine(txt, "build")).toBe(2);
-      expect(__test__.findScriptKeyLine(txt, "test")).toBe(3);
-      expect(__test__.findScriptKeyLine(txt, "missing")).toBeUndefined();
+      expect(getScriptLocations(txt).map(({ name, line }) => [name, line]))
+        .toEqual([["build", 2], ["test", 3]]);
+    });
+
+    it("uses the top-level script keys, not matching names in values or nested objects", () => {
+      const txt = [
+        "{",
+        '  "other": { "scripts": { "test": "wrong" } },',
+        '  "scripts": {',
+        '    "echo": "test",',
+        '    "te\\u0073t": "vitest"',
+        "  }",
+        "}"
+      ].join("\r\n");
+
+      expect(getScriptLocations(txt)[1]).toEqual({
+        name: "test", command: "vitest", line: 4, column: 4, keyLength: 11
+      });
     });
   });
 
@@ -450,6 +470,49 @@ describe("npm-play / Devkitx Script Runner - unit tests", () => {
   });
 
   describe("CodeLens provider", () => {
+    it("updates live, hides Run and Debug together, and preserves status on the script key", () => {
+      const provider = new __test__.PackageJsonScriptsCodeLensProvider();
+      const refresh = vi.fn();
+      provider.onDidChangeCodeLenses(refresh);
+      provider.setContext({
+        workspaceState: {
+          get: () => ({ "/repo::build": { running: false, lastExitCode: 0, lastDurationMs: 3500, runCount: 1 } })
+        }
+      } as any);
+      refresh.mockClear();
+
+      const [configurationChanged] = vi.mocked(vscode.workspace.onDidChangeConfiguration).mock.lastCall!;
+      const changeSetting = (key: string, value: string) => {
+        (vscode as any).__setConfig(key, value);
+        configurationChanged({ affectsConfiguration: (setting) => setting === key });
+      };
+      const packageJson = '{"scripts": {\n  "build": "tsc"\n}}';
+      const document = { uri: vscode.Uri.file("/repo/package.json"), getText: () => packageJson } as any;
+      const token = { isCancellationRequested: false } as any;
+      const position = new vscode.Position(1, 3);
+      (vscode as any).__setConfig("npmPlay.showDebugLens", true);
+      vi.mocked(fs.readFileSync).mockReturnValueOnce(packageJson);
+      expect(provider.provideCodeLenses(document, token).map((lens) => lens.command?.command))
+        .toEqual(["npmPlay.runScript", "npmPlay.runScriptDebug"]);
+      expect(provider.provideHover(document, position, token)).toBeUndefined();
+
+      changeSetting("npmPlay.gutterIcon", "all");
+      expect(refresh).not.toHaveBeenCalled();
+      changeSetting("npmPlay.codeLens", "hide");
+      expect(refresh).toHaveBeenCalledTimes(1);
+      expect(provider.provideCodeLenses(document, token)).toEqual([]);
+      const hover = provider.provideHover(document, position, token);
+      expect(hover?.contents).toEqual(expect.objectContaining({ value: expect.stringContaining("last: success") }));
+      expect(hover?.contents).toEqual(expect.objectContaining({ value: expect.stringContaining("3.5s") }));
+      expect(provider.provideHover(document, new vscode.Position(1, 15), token)).toBeUndefined();
+
+      changeSetting("npmPlay.codeLens", "show");
+      expect(refresh).toHaveBeenCalledTimes(2);
+      vi.mocked(fs.readFileSync).mockReturnValueOnce(packageJson);
+      expect(provider.provideCodeLenses(document, token)).toHaveLength(2);
+      provider.dispose();
+    });
+
     it("creates lenses for each script and includes badge based on status map", () => {
       // mock package.json content
       (fs.readFileSync as any).mockReturnValueOnce(
