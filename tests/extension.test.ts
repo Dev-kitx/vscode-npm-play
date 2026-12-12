@@ -44,6 +44,22 @@ vi.mock("vscode", () => {
     dispose() {}
   }
 
+  class CancellationTokenSource {
+    private readonly emitter = new EventEmitter<void>();
+    readonly token = {
+      isCancellationRequested: false,
+      onCancellationRequested: this.emitter.event
+    };
+    cancel() {
+      this.token.isCancellationRequested = true;
+      this.emitter.fire();
+    }
+    dispose() {}
+  }
+  class TestMessage {
+    constructor(public message: string) {}
+  }
+
   // Task-related minimal mocks
   class ShellExecution {
     constructor(public commandLine: string, public options: any) {}
@@ -91,6 +107,9 @@ vi.mock("vscode", () => {
     CodeLens,
     Hover,
     EventEmitter,
+    CancellationTokenSource,
+    TestMessage,
+    TestRunProfileKind: { Run: 1 },
     ShellExecution,
     Task,
     TreeItem,
@@ -102,7 +121,7 @@ vi.mock("vscode", () => {
     TaskRevealKind: { Always: "Always" },
     TaskPanelKind: { Dedicated: "Dedicated", Shared: "Shared" },
     Uri: {
-      file: (p: string) => ({ fsPath: p, toString: () => `file://${p}` }),
+      file: (p: string) => ({ path: p, fsPath: p, toString: () => `file://${p}` }),
     },
     workspace: {
       getConfiguration: vi.fn(() => ({
@@ -112,13 +131,15 @@ vi.mock("vscode", () => {
       })),
       getWorkspaceFolder: vi.fn(() => undefined),
       createFileSystemWatcher: vi.fn(() => ({
-        onDidChange: vi.fn(),
-        onDidCreate: vi.fn(),
-        onDidDelete: vi.fn(),
+        onDidChange: vi.fn(() => ({ dispose: vi.fn() })),
+        onDidCreate: vi.fn(() => ({ dispose: vi.fn() })),
+        onDidDelete: vi.fn(() => ({ dispose: vi.fn() })),
         dispose: vi.fn(),
       })),
       onDidChangeConfiguration: vi.fn(() => ({ dispose: vi.fn() })),
+      onDidChangeWorkspaceFolders: vi.fn(() => ({ dispose: vi.fn() })),
       findFiles: vi.fn(async () => []),
+      fs: { readFile: vi.fn() },
       asRelativePath: vi.fn((u: any) => u.fsPath ?? String(u)),
     },
     window: {
@@ -135,11 +156,14 @@ vi.mock("vscode", () => {
     },
     tasks: {
       executeTask: vi.fn(async () => undefined),
-      onDidStartTaskProcess: vi.fn(),
-      onDidEndTaskProcess: vi.fn(),
+      onDidStartTaskProcess: vi.fn(() => ({ dispose: vi.fn() })),
+      onDidEndTaskProcess: vi.fn(() => ({ dispose: vi.fn() })),
+      onDidEndTask: vi.fn(() => ({ dispose: vi.fn() })),
     },
+    tests: { createTestController: vi.fn() },
     languages: {
       registerCodeLensProvider: vi.fn(() => ({ dispose: () => {} })),
+      registerHoverProvider: vi.fn(() => ({ dispose: () => {} })),
     },
     commands: {
       registerCommand: vi.fn(() => ({ dispose: () => {} })),
@@ -158,8 +182,9 @@ vi.mock("vscode", () => {
 
 import * as fs from "fs";
 import * as vscode from "vscode";
-import { __test__ } from "../src/extension";
+import { activate, __test__ } from "../src/extension";
 import { getScriptLocations } from "../src/scriptLocations";
+import { filterGutterScripts, ScriptGutter } from "../src/scriptGutter";
 
 describe("npm-play / Devkitx Script Runner - unit tests", () => {
   beforeEach(() => {
@@ -466,6 +491,207 @@ describe("npm-play / Devkitx Script Runner - unit tests", () => {
       const hp = new __test__.ScriptHistoryProvider();
       hp.setContext(fakeCtx);
       expect(hp.getChildren().length).toBe(0);
+    });
+  });
+
+  describe("gutter scripts", () => {
+    const packageUri = vscode.Uri.file("/repo/package.json");
+    const packageJson = '{\n  "scripts": {\n    "build": "tsc",\n    "test": "vitest",\n    "clean": "echo clean"\n  }\n}';
+    const settingsChanged = (key: string) => ({ affectsConfiguration: (setting: string) => setting === key });
+
+    function mockTestingController() {
+      const items = new Map<string, vscode.TestItem>();
+      const cancellation = new vscode.CancellationTokenSource();
+      const run = {
+        token: cancellation.token,
+        started: vi.fn(),
+        passed: vi.fn(),
+        failed: vi.fn(),
+        skipped: vi.fn(),
+        errored: vi.fn(),
+        end: vi.fn()
+      };
+      const controller = {
+        items: {
+          get: (id: string) => items.get(id),
+          forEach: (callback: (item: vscode.TestItem) => void) => items.forEach((item) => callback(item)),
+          replace: (replacement: readonly vscode.TestItem[]) => {
+            items.clear();
+            replacement.forEach((item) => items.set(item.id, item));
+          },
+        },
+        createTestItem: vi.fn((id, label, uri) => ({ id, label, uri })),
+        createRunProfile: vi.fn(),
+        createTestRun: vi.fn(() => run),
+        dispose: vi.fn()
+      };
+      vi.mocked(vscode.tests.createTestController).mockReturnValueOnce(controller as any);
+      return { controller, items, run, cancellation };
+    }
+
+    function mockContext(): vscode.ExtensionContext {
+      const store = new Map();
+      return {
+        subscriptions: [],
+        workspaceState: {
+          get: (key: string, fallback: unknown) => store.get(key) ?? fallback,
+          update: async (key: string, value: unknown) => { store.set(key, value); }
+        }
+      } as any;
+    }
+
+    it.each([
+      ["off", []],
+      ["favorites", ["test"]],
+      ["all", ["build", "test", "clean"]]
+    ] as const)("filters the %s mode", (mode, expected) => {
+      const scripts = getScriptLocations(packageJson);
+      expect(filterGutterScripts(scripts, mode, (name) => name === "test").map(({ name }) => name))
+        .toEqual(expected);
+    });
+
+    it("refreshes Testing items on settings, pin changes, saved manifests, and workspace changes", async () => {
+      const context = mockContext();
+      const { items } = mockTestingController();
+      (vscode as any).__setConfig("npmPlay.enableStatusBar", false);
+      activate(context);
+      try {
+        expect(vscode.workspace.findFiles).not.toHaveBeenCalled();
+        expect(vscode.tests.createTestController).not.toHaveBeenCalled();
+
+        vi.mocked(vscode.workspace.findFiles).mockResolvedValue([packageUri]);
+        vi.mocked(vscode.workspace.fs.readFile).mockResolvedValue(Buffer.from(packageJson));
+        const [changeSettings] = vi.mocked(vscode.workspace.onDidChangeConfiguration).mock.lastCall!;
+        const setMode = (mode: string) => {
+          (vscode as any).__setConfig("npmPlay.gutterIcon", mode);
+          changeSettings(settingsChanged("npmPlay.gutterIcon"));
+        };
+        const labels = () => [...items.values()].map(({ label }) => label);
+        const pin = vi.mocked(vscode.commands.registerCommand).mock.calls
+          .find(([name]) => name === "npmPlay.togglePin")![1];
+        const toggleTest = async () => {
+          vi.mocked(fs.readFileSync).mockReturnValueOnce(packageJson);
+          vi.mocked(vscode.window.showQuickPick).mockImplementationOnce(async (choices: any) =>
+            choices.find((item: any) => item.data.scriptName === "test")
+          );
+          await pin();
+        };
+
+        setMode("favorites");
+        await toggleTest();
+        await vi.waitFor(() => expect(labels()).toEqual(["test"]));
+        const [testItem] = items.values();
+        expect(testItem.uri).toBe(packageUri);
+        expect(testItem.range.start).toEqual(new vscode.Position(3, 4));
+        await toggleTest();
+        await vi.waitFor(() => expect(labels()).toEqual([]));
+
+        setMode("all");
+        await vi.waitFor(() => expect(labels()).toEqual(["build", "test", "clean"]));
+        vi.mocked(vscode.workspace.fs.readFile).mockResolvedValue(Buffer.from('{"scripts":{"test":"vitest"}}'));
+        const watcher = vi.mocked(vscode.workspace.createFileSystemWatcher).mock.results.at(-1)!.value;
+        vi.mocked(watcher.onDidChange).mock.lastCall![0](packageUri);
+        await vi.waitFor(() => expect(labels()).toEqual(["test"]));
+        expect([...items.values()][0].range.start.line).toBe(0);
+
+        vi.mocked(vscode.workspace.findFiles).mockResolvedValue([]);
+        vi.mocked(vscode.workspace.onDidChangeWorkspaceFolders).mock.lastCall![0]({ added: [], removed: [] });
+        await vi.waitFor(() => expect(labels()).toEqual([]));
+
+        vi.mocked(vscode.workspace.findFiles).mockResolvedValue([packageUri]);
+        vi.mocked(vscode.workspace.onDidChangeWorkspaceFolders).mock.lastCall![0]({ added: [], removed: [] });
+        await vi.waitFor(() => expect(labels()).toEqual(["test"]));
+        setMode("off");
+        expect(labels()).toEqual([]);
+      } finally {
+        context.subscriptions.forEach((subscription) => subscription.dispose());
+      }
+    });
+
+    it("prevents a pending discovery from repopulating items after turning icons off", async () => {
+      (vscode as any).__setConfig("npmPlay.gutterIcon", "all");
+      vi.mocked(vscode.workspace.findFiles).mockResolvedValueOnce([packageUri]);
+      let finishRead!: (bytes: Uint8Array) => void;
+      vi.mocked(vscode.workspace.fs.readFile).mockImplementationOnce(() =>
+        new Promise((resolve) => { finishRead = resolve; })
+      );
+      const gutter = new ScriptGutter(() => () => false, vi.fn());
+      try {
+        await vi.waitFor(() => expect(finishRead).toBeDefined());
+        (vscode as any).__setConfig("npmPlay.gutterIcon", "off");
+        vi.mocked(vscode.workspace.onDidChangeConfiguration).mock.lastCall![0](settingsChanged("npmPlay.gutterIcon"));
+        finishRead(Buffer.from(packageJson));
+        await new Promise((resolve) => setImmediate(resolve));
+        expect(vscode.tests.createTestController).not.toHaveBeenCalled();
+      } finally {
+        gutter.dispose();
+      }
+    });
+
+    it("runs through the existing task pipeline and reports pass, failure and declined confirmation", async () => {
+      const context = mockContext();
+      const { controller, items, run, cancellation } = mockTestingController();
+      (vscode as any).__setConfig("npmPlay.enableStatusBar", false);
+      (vscode as any).__setConfig("npmPlay.gutterIcon", "all");
+      (vscode as any).__setConfig("npmPlay.packageManager", "npm");
+      (vscode as any).__setConfig("npmPlay.terminalPerScript", false);
+      vi.mocked(vscode.workspace.findFiles).mockResolvedValueOnce([packageUri]);
+      vi.mocked(vscode.workspace.fs.readFile).mockResolvedValueOnce(Buffer.from(packageJson));
+      vi.mocked(fs.readFileSync).mockReturnValueOnce(packageJson).mockReturnValueOnce(packageJson).mockReturnValueOnce(packageJson);
+      activate(context);
+      try {
+        const [startProcess] = vi.mocked(vscode.tasks.onDidStartTaskProcess).mock.lastCall!;
+        const [endProcess] = vi.mocked(vscode.tasks.onDidEndTaskProcess).mock.lastCall!;
+        const [endTask] = vi.mocked(vscode.tasks.onDidEndTask).mock.lastCall!;
+        const runTask = (exitCode: number) => async (task: vscode.Task) => {
+          const execution = { task, terminate: vi.fn() };
+          expect(task.name).toBe("npm-play Scripts");
+          expect(task.presentationOptions.panel).toBe(vscode.TaskPanelKind.Shared);
+          startProcess({ execution, processId: 1 });
+          endProcess({ execution, exitCode });
+          endTask({ execution });
+          return execution;
+        };
+        vi.mocked(vscode.tasks.executeTask).mockImplementationOnce(runTask(0)).mockImplementationOnce(runTask(2));
+        await vi.waitFor(() => expect(items.size).toBe(3));
+        const runProfile = controller.createRunProfile.mock.lastCall![2];
+        await runProfile({});
+
+        const [build, test, clean] = items.values();
+        expect(run.started.mock.calls).toEqual([[build], [test]]);
+        expect(run.passed).toHaveBeenCalledWith(build, expect.any(Number));
+        expect(run.failed).toHaveBeenCalledWith(test, expect.objectContaining({ message: expect.stringContaining("2") }), expect.any(Number));
+        expect(run.skipped).toHaveBeenCalledWith(clean);
+        expect(run.end).toHaveBeenCalledOnce();
+        expect(vscode.tasks.executeTask).toHaveBeenCalledTimes(2);
+        expect(vscode.window.showWarningMessage).toHaveBeenCalledOnce();
+        expect(__test__.loadStatsMap(context)).toMatchObject({
+          "/repo::build": { running: false, lastExitCode: 0, runCount: 1 },
+          "/repo::test": { running: false, lastExitCode: 2, runCount: 1 }
+        });
+
+        vi.mocked(fs.readFileSync).mockReturnValueOnce(packageJson);
+        const terminate = vi.fn();
+        vi.mocked(vscode.tasks.executeTask).mockImplementationOnce(async (task) => {
+          const execution = { task, terminate };
+          terminate.mockImplementation(() => endTask({ execution }));
+          startProcess({ execution, processId: 1 });
+          return execution;
+        });
+        const secondRun = runProfile({ include: [build, test], exclude: [test] });
+        await vi.waitFor(() => expect(run.started).toHaveBeenCalledTimes(3));
+        cancellation.cancel();
+        await secondRun;
+        expect(terminate).toHaveBeenCalledOnce();
+        expect(run.skipped).toHaveBeenCalledWith(build);
+        expect(run.end).toHaveBeenCalledTimes(2);
+        expect(vscode.tasks.executeTask).toHaveBeenCalledTimes(3);
+        expect(__test__.loadStatsMap(context)["/repo::build"]).toMatchObject({
+          running: false, lastExitCode: -1, runCount: 2
+        });
+      } finally {
+        context.subscriptions.forEach((subscription) => subscription.dispose());
+      }
     });
   });
 

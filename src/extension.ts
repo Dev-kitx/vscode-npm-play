@@ -1,7 +1,9 @@
 import * as vscode from "vscode";
 import * as fs from "fs";
 import * as path from "path";
-import { getScriptLocations, type ScriptLocation } from "./scriptLocations";
+import { getScriptLocations } from "./scriptLocations";
+import { scriptRange } from "./scriptEditor";
+import { ScriptGutter, type RunResult } from "./scriptGutter";
 
 type PackageJson = { name?: string; scripts?: Record<string, string> };
 
@@ -27,9 +29,6 @@ const STATE_PINNED = "npmPlay.pinned.v1"; // workspaceState (string[])
 const TASK_TYPE = "npmPlay";
 const STATS_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
 const STATS_MAX_ENTRIES = 200;
-
-// In-memory start times for duration tracking (session only, not persisted)
-const _taskStartTimes = new Map<ScriptKey, number>();
 
 function readJsonFile<T>(filePath: string): T | undefined {
   try {
@@ -199,12 +198,14 @@ function makeTask(
   cwd: string,
   label: string,
   commandLine: string,
-  perScriptTerminal: boolean
+  perScriptTerminal: boolean,
+  scriptName?: string
 ): vscode.Task {
   const definition: vscode.TaskDefinition = {
     type: TASK_TYPE,
     cwd,
-    label
+    label,
+    scriptName
   };
 
   const exec = new vscode.ShellExecution(commandLine, { cwd });
@@ -251,8 +252,12 @@ function codeLensesShown(): boolean {
   return vscode.workspace.getConfiguration().get<string>("npmPlay.codeLens", "show") !== "hide";
 }
 
-function scriptRange({ line, column, keyLength }: ScriptLocation): vscode.Range {
-  return new vscode.Range(new vscode.Position(line, column), new vscode.Position(line, column + keyLength));
+function statusBadge(st?: ScriptRunStatus): string {
+  return st?.running ? "●"
+    : st?.lastExitCode === 0 ? "✔"
+    : st?.lastExitCode === -1 ? "⊘"
+    : typeof st?.lastExitCode === "number" ? "✖"
+    : "";
 }
 
 function scriptTooltip(name: string, cmd: string, st?: ScriptRunStatus): vscode.MarkdownString {
@@ -266,7 +271,7 @@ function scriptTooltip(name: string, cmd: string, st?: ScriptRunStatus): vscode.
     "",
     `\`${cmd}\``,
     "",
-    `**Status:** ${result}`,
+    `**Status:** ${[statusBadge(st), result].filter(Boolean).join(" ")}`,
     `**Last run:** ${formatWhen(st?.lastRunAt)}`,
     `**Run count:** ${st?.runCount ?? 0}`,
     ...(typeof st?.lastDurationMs === "number" ? [`**Duration:** ${formatDuration(st.lastDurationMs)}`] : [])
@@ -343,15 +348,7 @@ class PackageJsonScriptsCodeLensProvider implements vscode.CodeLensProvider, vsc
       const key = makeScriptKey(cwd, name);
       const st = map[key];
 
-      const badge = st?.running
-        ? "●"
-        : st?.lastExitCode === 0
-        ? "✔"
-        : st?.lastExitCode === -1
-        ? "⊘"
-        : typeof st?.lastExitCode === "number"
-        ? "✖"
-        : "";
+      const badge = statusBadge(st);
 
       const durationStr =
         badge && typeof st?.lastDurationMs === "number"
@@ -423,15 +420,7 @@ class HistoryItem extends vscode.TreeItem {
   ) {
     super(scriptName, vscode.TreeItemCollapsibleState.None);
 
-    const badge = status.running
-      ? "●"
-      : status.lastExitCode === 0
-      ? "✔"
-      : status.lastExitCode === -1
-      ? "⊘"
-      : typeof status.lastExitCode === "number"
-      ? "✖"
-      : "○";
+    const badge = statusBadge(status) || "○";
 
     const dur =
       typeof status.lastDurationMs === "number"
@@ -514,48 +503,125 @@ class ScriptHistoryProvider
 
 // ---- Command handlers ----
 
-async function runScript(
-  context: vscode.ExtensionContext,
-  cwd: string,
-  scriptName: string,
-  scriptCmd?: string,
-  debug?: boolean
-): Promise<void> {
-  const pm = getConfiguredPackageManager(cwd);
+type RunOptions = { token: vscode.CancellationToken; started: () => void };
+type PendingRun = {
+  scriptName: string;
+  startTime: number;
+  exitCode?: number;
+  options?: RunOptions;
+  resolve: (result: RunResult) => void;
+};
 
-  if (isDangerous(scriptName, scriptCmd)) {
-    const ok = await confirmDanger(scriptName);
-    if (!ok) return;
+class ScriptRunner implements vscode.Disposable {
+  private readonly pending = new Map<ScriptKey, PendingRun>();
+  private readonly subscriptions: vscode.Disposable[];
+
+  constructor(private readonly context: vscode.ExtensionContext, private readonly refresh: () => void) {
+    this.subscriptions = [
+      vscode.tasks.onDidStartTaskProcess(({ execution }) => {
+        const key = this.taskKey(execution.task);
+        if (key) this.pending.get(key)?.options?.started();
+      }),
+      vscode.tasks.onDidEndTaskProcess(({ execution, exitCode }) => {
+        const key = this.taskKey(execution.task);
+        const pending = key && this.pending.get(key);
+        if (pending) pending.exitCode = exitCode;
+      }),
+      vscode.tasks.onDidEndTask(({ execution }) => {
+        // A task can end without a process event (e.g. launch was cancelled).
+        const key = this.taskKey(execution.task);
+        if (key) this.finish(key, this.pending.get(key)?.exitCode ?? -1);
+      })
+    ];
   }
 
-  const perScriptTerminal = vscode.workspace
-    .getConfiguration()
-    .get<boolean>("npmPlay.terminalPerScript", true);
+  private taskKey({ definition }: vscode.Task): ScriptKey | undefined {
+    const { type, cwd, scriptName } = definition;
+    if (type === TASK_TYPE && typeof cwd === "string" && typeof scriptName === "string") {
+      return makeScriptKey(cwd, scriptName);
+    }
+  }
 
-  const cmdLine = debug
-    ? buildDebugCommand(pm, scriptName)
-    : buildRunCommand(pm, scriptName);
+  async runScript({ cwd, scriptName, scriptCmd }: ScriptLensData, debug = false, options?: RunOptions): Promise<RunResult> {
+    if (options?.token.isCancellationRequested) return { exitCode: -1 };
 
-  const folderName = path.basename(cwd);
-  const label = perScriptTerminal
-    ? `npm-play: ${scriptName} (${folderName})`
-    : `npm-play Scripts`;
+    // Use the current saved command, including for runs launched from history or Testing.
+    const scripts = readJsonFile<PackageJson>(path.join(cwd, "package.json"))?.scripts;
+    const savedCommand = scripts && Object.prototype.hasOwnProperty.call(scripts, scriptName) ? scripts[scriptName] : undefined;
+    if (options && typeof savedCommand !== "string") return { exitCode: -1 };
+    const pm = getConfiguredPackageManager(cwd);
+    if (isDangerous(scriptName, savedCommand ?? scriptCmd) && !(await confirmDanger(scriptName))) {
+      return { exitCode: -1 };
+    }
 
-  const task = makeTask(cwd, label, cmdLine, perScriptTerminal);
+    const key = makeScriptKey(cwd, scriptName);
+    if (options?.token.isCancellationRequested || this.pending.has(key)) return { exitCode: -1 };
 
-  const key = makeScriptKey(cwd, scriptName);
-  const map = loadStatsMap(context);
-  const st = getOrInitStatus(map, key);
-  st.running = true;
-  st.runCount = (st.runCount ?? 0) + 1;
-  st.lastRunAt = Date.now();
-  _taskStartTimes.set(key, Date.now()); // record start for duration tracking
-  await saveStatsMap(context, map);
+    const perScriptTerminal = vscode.workspace.getConfiguration().get<boolean>("npmPlay.terminalPerScript", true);
+    const cmdLine = debug ? buildDebugCommand(pm, scriptName) : buildRunCommand(pm, scriptName);
+    const label = perScriptTerminal ? `npm-play: ${scriptName} (${path.basename(cwd)})` : "npm-play Scripts";
+    const task = makeTask(cwd, label, cmdLine, perScriptTerminal, scriptName);
 
-  await vscode.tasks.executeTask(task);
+    const map = loadStatsMap(this.context);
+    const st = getOrInitStatus(map, key);
+    const startTime = Date.now();
+    st.running = true;
+    st.runCount = (st.runCount ?? 0) + 1;
+    st.lastRunAt = startTime;
+    const completion = new Promise<RunResult>((resolve) => this.pending.set(key, { scriptName, startTime, options, resolve }));
+
+    let cancellation: vscode.Disposable | undefined;
+    try {
+      await saveStatsMap(this.context, map);
+      this.refresh();
+      if (options?.token.isCancellationRequested) {
+        this.finish(key, -1);
+      } else {
+        const execution = await vscode.tasks.executeTask(task);
+        cancellation = options?.token.onCancellationRequested(() => execution.terminate());
+        if (options?.token.isCancellationRequested && this.pending.has(key)) execution.terminate();
+      }
+      return await completion;
+    } catch (error) {
+      this.finish(key, 1);
+      throw error;
+    } finally {
+      cancellation?.dispose();
+    }
+  }
+
+  private finish(key: ScriptKey, code: number): void {
+    const pending = this.pending.get(key);
+    if (!pending) return;
+    this.pending.delete(key);
+    const exitCode = pending.options?.token.isCancellationRequested ? -1 : code;
+    const durationMs = Date.now() - pending.startTime;
+    const map = loadStatsMap(this.context);
+    const st = getOrInitStatus(map, key);
+    st.running = false;
+    st.lastExitCode = exitCode;
+    st.lastRunAt = Date.now();
+    st.lastDurationMs = durationMs;
+    void saveStatsMap(this.context, map)
+      .catch((error) => console.error("npm-play: Cannot save script status", error))
+      .then(() => {
+        this.refresh();
+        const notifyAfterMs = vscode.workspace.getConfiguration().get<number>("npmPlay.notifyAfterMs", 0);
+        if (notifyAfterMs > 0 && durationMs >= notifyAfterMs) {
+          void vscode.window.showInformationMessage(
+            `npm-play: "${pending.scriptName}" finished ${statusBadge(st)} in ${formatDuration(durationMs)}`
+          );
+        }
+        pending.resolve({ exitCode, durationMs });
+      });
+  }
+
+  dispose(): void {
+    this.subscriptions.forEach((subscription) => subscription.dispose());
+  }
 }
 
-async function runLauncher(context: vscode.ExtensionContext): Promise<void> {
+async function runLauncher(context: vscode.ExtensionContext, runner: ScriptRunner): Promise<void> {
   const files = await vscode.workspace.findFiles(
     "**/package.json",
     "**/node_modules/**",
@@ -627,16 +693,10 @@ async function runLauncher(context: vscode.ExtensionContext): Promise<void> {
 
   if (!pick?.data) return;
 
-  await runScript(
-    context,
-    pick.data.cwd,
-    pick.data.scriptName,
-    pick.data.scriptCmd,
-    false
-  );
+  await runner.runScript(pick.data);
 }
 
-async function togglePin(context: vscode.ExtensionContext): Promise<void> {
+async function togglePin(context: vscode.ExtensionContext): Promise<boolean> {
   const files = await vscode.workspace.findFiles(
     "**/package.json",
     "**/node_modules/**",
@@ -669,7 +729,7 @@ async function togglePin(context: vscode.ExtensionContext): Promise<void> {
 
   if (items.length === 0) {
     vscode.window.showInformationMessage("No scripts found.");
-    return;
+    return false;
   }
 
   const pick = await vscode.window.showQuickPick(items, {
@@ -678,7 +738,7 @@ async function togglePin(context: vscode.ExtensionContext): Promise<void> {
     matchOnDetail: true
   });
 
-  if (!pick) return;
+  if (!pick) return false;
 
   if (pinned.has(pick.key)) {
     pinned.delete(pick.key);
@@ -689,6 +749,7 @@ async function togglePin(context: vscode.ExtensionContext): Promise<void> {
   }
 
   await savePinnedSet(context, pinned);
+  return true;
 }
 
 // ---- Extension lifecycle ----
@@ -711,80 +772,28 @@ export function activate(context: vscode.ExtensionContext) {
     vscode.window.registerTreeDataProvider("npmPlay.historyView", historyProvider)
   );
 
-  // Task lifecycle: update badges + history
-  context.subscriptions.push(
-    vscode.tasks.onDidStartTaskProcess(async (e) => {
-      const t = e.execution.task;
-      if (t.definition?.type !== TASK_TYPE) return;
-      provider.setContext(context);
-      historyProvider.refresh();
-    }),
-
-    vscode.tasks.onDidEndTaskProcess(async (e) => {
-      const t = e.execution.task;
-      if (t.definition?.type !== TASK_TYPE) return;
-
-      const def = t.definition as any;
-      const cwd: string | undefined = def.cwd;
-      const label: string | undefined = def.label;
-
-      if (!cwd || !label) {
-        provider.setContext(context);
-        historyProvider.refresh();
-        return;
-      }
-
-      // Extract script name from label "npm-play: <script> (<folder>)"
-      let scriptName = label;
-      const m = label.match(/^npm-play:\s(.+?)\s\(/);
-      if (m?.[1]) scriptName = m[1];
-
-      const key = makeScriptKey(cwd, scriptName);
-      const map = loadStatsMap(context);
-      const st = getOrInitStatus(map, key);
-
-      st.running = false;
-      // -1 = cancelled/killed; undefined exit means process was terminated externally
-      st.lastExitCode = typeof e.exitCode === "number" ? e.exitCode : -1;
-      st.lastRunAt = Date.now();
-
-      // Compute duration from the in-memory start time
-      const startTime = _taskStartTimes.get(key);
-      if (startTime !== undefined) {
-        st.lastDurationMs = Date.now() - startTime;
-        _taskStartTimes.delete(key);
-      }
-
-      await saveStatsMap(context, map);
-      provider.setContext(context);
-      historyProvider.refresh();
-
-      // Notify if the script ran longer than the configured threshold
-      const notifyAfterMs = vscode.workspace
-        .getConfiguration()
-        .get<number>("npmPlay.notifyAfterMs", 0);
-      if (notifyAfterMs > 0 && (st.lastDurationMs ?? 0) >= notifyAfterMs) {
-        const icon =
-          st.lastExitCode === 0 ? "✔" : st.lastExitCode === -1 ? "⊘" : "✖";
-        const dur =
-          st.lastDurationMs !== undefined
-            ? formatDuration(st.lastDurationMs)
-            : "unknown duration";
-        vscode.window.showInformationMessage(
-          `npm-play: "${scriptName}" finished ${icon} in ${dur}`
-        );
-      }
-    })
+  const runner = new ScriptRunner(context, () => {
+    provider.setContext(context);
+    historyProvider.refresh();
+  });
+  const gutter = new ScriptGutter(
+    () => {
+      const pinned = loadPinnedSet(context);
+      return (cwd, scriptName) => pinned.has(makeScriptKey(cwd, scriptName));
+    },
+    (uri, scriptName, token, started) => runner.runScript(
+      { fileUri: uri.toString(), cwd: path.dirname(uri.fsPath), scriptName },
+      false, { token, started }
+    )
   );
+  context.subscriptions.push(runner, gutter);
 
   context.subscriptions.push(
     vscode.commands.registerCommand(
       "npmPlay.runScript",
       async (data: ScriptLensData) => {
         if (!data?.cwd || !data?.scriptName) return;
-        await runScript(context, data.cwd, data.scriptName, data.scriptCmd, false);
-        provider.setContext(context);
-        historyProvider.refresh();
+        await runner.runScript(data);
       }
     ),
 
@@ -792,27 +801,23 @@ export function activate(context: vscode.ExtensionContext) {
       "npmPlay.runScriptDebug",
       async (data: ScriptLensData) => {
         if (!data?.cwd || !data?.scriptName) return;
-        await runScript(context, data.cwd, data.scriptName, data.scriptCmd, true);
-        provider.setContext(context);
-        historyProvider.refresh();
+        await runner.runScript(data, true);
       }
     ),
 
     vscode.commands.registerCommand("npmPlay.launcher", async () => {
-      await runLauncher(context);
+      await runLauncher(context, runner);
     }),
 
     vscode.commands.registerCommand("npmPlay.togglePin", async () => {
-      await togglePin(context);
+      if (await togglePin(context)) gutter.requestRefresh();
     }),
 
     vscode.commands.registerCommand(
       "npmPlay.rerunFromHistory",
       async (data: ScriptLensData) => {
         if (!data?.cwd || !data?.scriptName) return;
-        await runScript(context, data.cwd, data.scriptName, data.scriptCmd, false);
-        provider.setContext(context);
-        historyProvider.refresh();
+        await runner.runScript(data);
       }
     )
   );

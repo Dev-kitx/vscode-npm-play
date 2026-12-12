@@ -19,7 +19,8 @@
         "Programming Languages"
     ],
     "activationEvents": [
-        "workspaceContains:package.json"
+        "workspaceContains:package.json",
+        "workspaceContains:**/package.json"
     ],
     "main": "./dist/extension.js",
     "contributes": {
@@ -68,6 +69,17 @@
                     ],
                     "default": "show",
                     "description": "Control npm-play CodeLens above package.json scripts."
+                },
+                "npmPlay.gutterIcon": {
+                    "type": "string",
+                    "enum": ["off", "favorites", "all"],
+                    "enumDescriptions": [
+                        "Do not add npm-play gutter icons or Testing entries.",
+                        "Show a run icon for pinned scripts only.",
+                        "Show a run icon for every package.json script."
+                    ],
+                    "default": "off",
+                    "description": "Control npm-play's native Testing gutter icons and Testing sidebar entries. Icons require testing.gutterEnabled."
                 },
                 "npmPlay.showDebugLens": {
                     "type": "boolean",
