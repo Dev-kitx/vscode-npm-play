@@ -1,7 +1,7 @@
 {
     "name": "npm-scripts-play",
     "displayName": "npm Scripts Play ▶",
-    "description": "Adds ▶ Run CodeLens actions for package.json scripts.",
+    "description": "Run and debug package.json scripts with CodeLens or gutter play buttons. Pin favorites and review run status and history.",
     "version": "0.1.14",
     "publisher": "Dev-kitx",
     "repository": {
@@ -23,6 +23,13 @@
         "workspaceContains:**/package.json"
     ],
     "main": "./dist/extension.js",
+    "icon": "assets/icon.png",
+    "capabilities": {
+        "untrustedWorkspaces": {
+            "supported": "limited",
+            "description": "Package scripts can only run in a trusted workspace."
+        }
+    },
     "contributes": {
         "commands": [
             {
@@ -93,7 +100,10 @@
                 },
                 "npmPlay.codeLens": {
                     "type": "string",
-                    "enum": ["show", "hide"],
+                    "enum": [
+                        "show",
+                        "hide"
+                    ],
                     "enumDescriptions": [
                         "Show inline Run, status, and optional Debug CodeLens.",
                         "Hide all npm-play CodeLens. Run status remains available on hover."
@@ -103,7 +113,11 @@
                 },
                 "npmPlay.gutterIcon": {
                     "type": "string",
-                    "enum": ["off", "favorites", "all"],
+                    "enum": [
+                        "off",
+                        "favorites",
+                        "all"
+                    ],
                     "enumDescriptions": [
                         "Do not add npm-play gutter icons or Testing entries.",
                         "Show a run icon for pinned scripts only.",
@@ -126,6 +140,11 @@
                     "type": "boolean",
                     "default": true,
                     "description": "Show the package script launcher in the status bar."
+                },
+                "npmPlay.statusBarText": {
+                    "type": "string",
+                    "default": "npm-play ▶",
+                    "description": "Label for the package script launcher in the status bar."
                 },
                 "npmPlay.dangerConfirm": {
                     "type": "boolean",
@@ -158,6 +177,8 @@
         "typecheck": "tsc -p . --noEmit",
         "bundle": "node esbuild.js",
         "bundle:watch": "node esbuild.js --watch",
+        "package:vsix": "vsce package --no-dependencies --out dist/npm-play.vsix",
+        "test:vsix": "node scripts/test-vsix.cjs",
         "vscode:prepublish": "npm run typecheck && npm run bundle",
         "watch": "tsc -watch -p .",
         "test": "vitest run",
@@ -169,6 +190,8 @@
         "@types/node": "^26.6.11",
         "@types/vscode": "^1.146.0",
         "@vitest/coverage-v8": "^5.1.2",
+        "@vscode/test-electron": "^3.1.0",
+        "@vscode/vsce": "^4.1.1",
         "esbuild": "^0.28.2",
         "jsonc-parser": "^3.3.1",
         "typescript": "^7.0.2",
@@ -183,6 +206,11 @@
         "dependency management",
         "dev tools"
     ],
+    "overrides": {
+        "@vscode/vsce": {
+            "minimatch": "^11.0.8"
+        }
+    },
     "author": "akashb",
     "license": "MIT",
     "galleryBanner": {

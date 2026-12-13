@@ -175,30 +175,43 @@ function formatDuration(ms: number): string {
   return `${min}m${s > 0 ? ` ${s}s` : ""}`;
 }
 
-/** Args are intentionally NOT supported (user asked to remove). */
-function buildRunCommand(pm: "npm" | "yarn" | "pnpm", scriptName: string): string {
-  if (pm === "npm") return `npm run ${scriptName}`;
-  if (pm === "yarn") return `yarn ${scriptName}`;
-  return `pnpm ${scriptName}`;
+function canRunScriptName(name: string): boolean {
+  // VS Code still builds a shell command from the argument array. Reject
+  // shell syntax and option-like names even where platform quoting differs.
+  return /^[a-zA-Z0-9_.@]/.test(name) && !/[^a-zA-Z0-9_.@: /-]/.test(name) && name === name.trim();
 }
 
-/** Debug is "best effort" via NODE_OPTIONS; still no args support. */
-function buildDebugCommand(
-  pm: "npm" | "yarn" | "pnpm",
-  scriptName: string
-): string {
-  const debugPrefix =
-    process.platform === "win32"
-      ? `set NODE_OPTIONS=--inspect-brk && `
-      : `NODE_OPTIONS="--inspect-brk" `;
+function packageManagerExecutable(pm: string, platform = process.platform, searchPath = process.env.PATH ?? ""): string {
+  if (platform !== "win32") return pm;
+  // PowerShell can prefer npm.ps1 (or the equivalent Corepack shim) and
+  // reject it under its execution policy. Use the existing .exe or .cmd.
+  for (const dir of searchPath.split(path.win32.delimiter).filter(Boolean)) {
+    for (const extension of [".exe", ".cmd"]) {
+      if (fs.existsSync(path.win32.join(dir, pm + extension))) return pm + extension;
+    }
+  }
+  return pm + ".cmd";
+}
 
-  return debugPrefix + buildRunCommand(pm, scriptName);
+function createScriptExecution(
+  cwd: string,
+  pm: "npm" | "yarn" | "pnpm",
+  scriptName: string,
+  debug: boolean
+): vscode.ShellExecution {
+  return new vscode.ShellExecution(packageManagerExecutable(pm), [
+    "run",
+    { value: scriptName, quoting: vscode.ShellQuoting.Strong }
+  ], {
+    cwd,
+    ...(debug ? { env: { NODE_OPTIONS: "--inspect-brk" } } : {})
+  });
 }
 
 function makeTask(
   cwd: string,
   label: string,
-  commandLine: string,
+  execution: vscode.ShellExecution,
   perScriptTerminal: boolean,
   scriptName?: string
 ): vscode.Task {
@@ -209,8 +222,6 @@ function makeTask(
     scriptName
   };
 
-  const exec = new vscode.ShellExecution(commandLine, { cwd });
-
   const wsFolder =
     vscode.workspace.getWorkspaceFolder(vscode.Uri.file(cwd)) ?? undefined;
 
@@ -219,7 +230,7 @@ function makeTask(
     wsFolder ?? vscode.TaskScope.Workspace,
     label,
     "Package Script Runner",
-    exec
+    execution
   );
 
   task.presentationOptions = {
@@ -286,8 +297,10 @@ class PackageJsonScriptsCodeLensProvider implements vscode.CodeLensProvider, vsc
   public readonly onDidChangeCodeLenses = this._onDidChangeCodeLenses.event;
   private readonly _watcher: vscode.FileSystemWatcher;
   private readonly _configListener: vscode.Disposable;
+  private readonly _trustListener: vscode.Disposable;
 
   constructor() {
+    this._trustListener = vscode.workspace.onDidGrantWorkspaceTrust(() => this._onDidChangeCodeLenses.fire());
     this._configListener = vscode.workspace.onDidChangeConfiguration((e) => {
       if (
         e.affectsConfiguration("npmPlay.codeLens") ||
@@ -309,6 +322,7 @@ class PackageJsonScriptsCodeLensProvider implements vscode.CodeLensProvider, vsc
   dispose() {
     this._watcher.dispose();
     this._configListener.dispose();
+    this._trustListener.dispose();
     this._onDidChangeCodeLenses.dispose();
   }
 
@@ -316,7 +330,7 @@ class PackageJsonScriptsCodeLensProvider implements vscode.CodeLensProvider, vsc
     document: vscode.TextDocument,
     token: vscode.CancellationToken
   ): vscode.CodeLens[] {
-    if (token.isCancellationRequested || !codeLensesShown()) return [];
+    if (token.isCancellationRequested || !vscode.workspace.isTrusted || !codeLensesShown()) return [];
 
     const filePath = document.uri.fsPath;
     const cwd = path.dirname(filePath);
@@ -392,7 +406,7 @@ class PackageJsonScriptsCodeLensProvider implements vscode.CodeLensProvider, vsc
   }
 
   provideHover(document: vscode.TextDocument, position: vscode.Position, token: vscode.CancellationToken): vscode.Hover | undefined {
-    if (token.isCancellationRequested || codeLensesShown() || !this._context) return;
+    if (token.isCancellationRequested || (vscode.workspace.isTrusted && codeLensesShown()) || !this._context) return;
     const location = getScriptLocations(document.getText()).find(({ line, column, keyLength }) =>
       position.line === line && position.character >= column && position.character < column + keyLength
     );
@@ -543,15 +557,27 @@ class ScriptRunner implements vscode.Disposable {
     }
   }
 
-  async runScript({ cwd, scriptName, scriptCmd }: ScriptLensData, debug = false, options?: RunOptions): Promise<RunResult> {
+  async runScript({ cwd, scriptName }: ScriptLensData, debug = false, options?: RunOptions): Promise<RunResult> {
     if (options?.token.isCancellationRequested) return { exitCode: -1 };
+    if (!vscode.workspace.isTrusted) {
+      void vscode.window.showWarningMessage("npm-play: Trust this workspace before running package scripts.");
+      return { exitCode: -1 };
+    }
+
+    if (!canRunScriptName(scriptName)) {
+      void vscode.window.showWarningMessage("npm-play: This script name cannot be passed safely to the shell.");
+      return { exitCode: -1 };
+    }
 
     // Use the current saved command, including for runs launched from history or Testing.
     const scripts = readJsonFile<PackageJson>(path.join(cwd, "package.json"))?.scripts;
     const savedCommand = scripts && Object.prototype.hasOwnProperty.call(scripts, scriptName) ? scripts[scriptName] : undefined;
-    if (options && typeof savedCommand !== "string") return { exitCode: -1 };
+    if (typeof savedCommand !== "string") {
+      void vscode.window.showWarningMessage(`npm-play: "${scriptName}" is not a script in the saved package.json.`);
+      return { exitCode: -1 };
+    }
     const pm = getConfiguredPackageManager(cwd);
-    if (isDangerous(scriptName, savedCommand ?? scriptCmd) && !(await confirmDanger(scriptName))) {
+    if (isDangerous(scriptName, savedCommand) && !(await confirmDanger(scriptName))) {
       return { exitCode: -1 };
     }
 
@@ -560,11 +586,10 @@ class ScriptRunner implements vscode.Disposable {
 
     const config = vscode.workspace.getConfiguration();
     const perScriptTerminal = config.get<boolean>("npmPlay.terminalPerScript", true);
-    const cmdLine = debug ? buildDebugCommand(pm, scriptName) : buildRunCommand(pm, scriptName);
     const label = perScriptTerminal
       ? `npm-play: ${scriptName} (${path.basename(cwd)})`
       : config.get<string>("npmPlay.terminalName", "npm-play Scripts");
-    const task = makeTask(cwd, label, cmdLine, perScriptTerminal, scriptName);
+    const task = makeTask(cwd, label, createScriptExecution(cwd, pm, scriptName, debug), perScriptTerminal, scriptName);
 
     const map = loadStatsMap(this.context);
     const st = getOrInitStatus(map, key);
@@ -873,8 +898,9 @@ export const __test__ = {
   isDangerous,
   formatWhen,
   formatDuration,
-  buildRunCommand,
-  buildDebugCommand,
+  canRunScriptName,
+  packageManagerExecutable,
+  createScriptExecution,
   makeTask,
   confirmDanger,
   PackageJsonScriptsCodeLensProvider,

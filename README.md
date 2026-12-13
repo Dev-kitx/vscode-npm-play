@@ -6,8 +6,9 @@
 [![codecov](https://codecov.io/gh/Dev-Kitx/vscode-npm-play/branch/main/graph/badge.svg)](https://codecov.io/gh/Dev-Kitx/vscode-npm-play)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-**npm-play** is a lightweight VS Code extension that lets you run, debug, and monitor
-`package.json` scripts directly from the editor — with zero config and zero friction.
+**npm-play** runs `package.json` scripts from CodeLens or native gutter buttons.
+Pin favorites, open them from the launcher, and see the last run's status and duration
+without leaving the editor.
 
 Think of it as **npm scripts, but actually pleasant**.
 
@@ -25,6 +26,8 @@ typing, no argument prompts. Set `npmPlay.codeLens` to `"hide"` to remove the Ru
 badge, and optional Debug CodeLens. Hover over the script key to see status and duration
 even with CodeLens hidden.
 
+![VS Code showing Run CodeLens above package.json scripts and the last run's status and duration](assets/inline-codelens.png)
+
 ### ▶ Run scripts from the gutter
 
 Set `npmPlay.gutterIcon` to `"favorites"` for pinned scripts, or `"all"` for every script.
@@ -34,6 +37,8 @@ runs the script through npm-play, with the same terminal, confirmation prompts, 
 **Run All Tests** can also run the listed scripts, so enable only the scripts you want in
 that list. Settings and pin changes take effect without reloading. Save `package.json` to
 update the gutter locations.
+
+![VS Code showing a gutter play button and a Testing entry for the pinned build preview script](assets/gutter-favorites.png)
 
 ---
 
@@ -136,6 +141,11 @@ Enable via `npmPlay.showDebugLens: true`.
 Scripts that look destructive (e.g. `clean`, `rm`, `reset`, `prune`, `drop`) trigger a
 confirmation dialog before running. Configurable via `npmPlay.dangerConfirm`.
 
+Running scripts requires a trusted workspace. In Restricted Mode, run controls are
+hidden and execution is blocked. To keep the script name a literal shell argument,
+option-like names and names with shell metacharacters are not supported. Use ordinary
+names such as `build:preview`, `test/unit`, or `build preview`.
+
 ---
 
 ### 📍 Status bar launcher
@@ -224,6 +234,8 @@ npm run bundle       # production build
 npm run bundle:watch # rebuild on save
 npm test             # unit tests (Vitest)
 npm run typecheck    # TypeScript check without emit
+npm run package:vsix # build a local Marketplace-format package
+npm run test:vsix    # install and exercise it in isolated VS Code profiles
 ```
 
 > [!NOTE]
@@ -266,3 +278,10 @@ npm run typecheck    # TypeScript check without emit
    show it as skipped. In `favorites`, unpin and re-pin `hello` and verify its icon and
    Testing entry disappear and return. Save changes that move or remove a script key and
    check that its icon moves or disappears.
+5. Right-click a script's text and its line number to try **npm-play: toggle favorite**.
+   The line-number menu should hide it on non-script lines; the text menu should do
+   nothing there. Test a long-running script and cancel it from Testing. Confirm its
+   history and status show cancellation. Finally, check the status bar opens the launcher.
+
+See [Support](SUPPORT.md) for reporting issues and the [release checklist](RELEASE.md)
+for testing and publishing a candidate.

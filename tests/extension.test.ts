@@ -6,6 +6,7 @@ vi.mock("fs", () => {
   return {
     readFileSync: vi.fn(),
     accessSync: vi.fn(),
+    existsSync: vi.fn(),
     constants: { F_OK: 0 },
   };
 });
@@ -51,6 +52,7 @@ vi.mock("vscode", () => {
       onCancellationRequested: this.emitter.event
     };
     cancel() {
+      if (this.token.isCancellationRequested) return;
       this.token.isCancellationRequested = true;
       this.emitter.fire();
     }
@@ -62,7 +64,7 @@ vi.mock("vscode", () => {
 
   // Task-related minimal mocks
   class ShellExecution {
-    constructor(public commandLine: string, public options: any) {}
+    constructor(public command: string, public args: any[], public options: any) {}
   }
   class Task {
     public presentationOptions: any;
@@ -120,10 +122,13 @@ vi.mock("vscode", () => {
     TaskScope: { Workspace: "Workspace" },
     TaskRevealKind: { Always: "Always" },
     TaskPanelKind: { Dedicated: "Dedicated", Shared: "Shared" },
+    ShellQuoting: { Strong: 2 },
     Uri: {
       file: (p: string) => ({ path: p, fsPath: p, toString: () => `file://${p}` }),
     },
     workspace: {
+      isTrusted: true,
+      onDidGrantWorkspaceTrust: vi.fn(() => ({ dispose: vi.fn() })),
       getConfiguration: vi.fn(() => ({
         get: (key: string, def: any) => {
           return configStore.has(key) ? configStore.get(key) : def;
@@ -194,6 +199,7 @@ import { filterGutterScripts, ScriptGutter } from "../src/scriptGutter";
 describe("npm-play package scripts - unit tests", () => {
   beforeEach(() => {
     (vscode as any).__clearConfig?.();
+    Object.assign(vscode.workspace, { isTrusted: true });
     vi.clearAllMocks();
   });
 
@@ -330,17 +336,34 @@ describe("npm-play package scripts - unit tests", () => {
     });
   });
 
-  describe("buildRunCommand / buildDebugCommand", () => {
-    it("buildRunCommand uses correct package manager format", () => {
-      expect(__test__.buildRunCommand("npm", "build")).toBe("npm run build");
-      expect(__test__.buildRunCommand("yarn", "build")).toBe("yarn build");
-      expect(__test__.buildRunCommand("pnpm", "build")).toBe("pnpm build");
+  describe("script execution", () => {
+    it.each(["npm", "yarn", "pnpm"] as const)("passes a strongly quoted script argument to %s run", (manager) => {
+      expect(__test__.createScriptExecution("/repo", manager, "build preview", false)).toMatchObject({
+        command: process.platform === "win32" ? `${manager}.cmd` : manager,
+        args: ["run", { value: "build preview", quoting: vscode.ShellQuoting.Strong }],
+        options: { cwd: "/repo" }
+      });
     });
 
-    it("buildDebugCommand adds NODE_OPTIONS prefix", () => {
-      const cmd = __test__.buildDebugCommand("npm", "dev");
-      expect(cmd).toContain("inspect-brk");
-      expect(cmd).toContain("npm run dev");
+    it("sets NODE_OPTIONS through the task environment", () => {
+      expect(__test__.createScriptExecution("/repo", "npm", "dev", true).options?.env)
+        .toEqual({ NODE_OPTIONS: "--inspect-brk" });
+    });
+
+    it("uses Windows shims without depending on PowerShell script policy", () => {
+      expect(__test__.packageManagerExecutable("npm", "win32", "")).toBe("npm.cmd");
+      vi.mocked(fs.existsSync).mockReturnValueOnce(true);
+      expect(__test__.packageManagerExecutable("pnpm", "win32", "C:\\tools")).toBe("pnpm.exe");
+      expect(__test__.packageManagerExecutable("yarn", "linux", "")).toBe("yarn");
+    });
+
+    it("allows common names but rejects shell syntax, option prefixes and line breaks", () => {
+      for (const name of ["lint", "build:watch", "build preview", "test/unit", "@preview"]) {
+        expect(__test__.canRunScriptName(name)).toBe(true);
+      }
+      for (const name of ["", "--version", "build\n", " spaced", "build&check", "test%PATH%", "foo'bar"]) {
+        expect(__test__.canRunScriptName(name)).toBe(false);
+      }
     });
   });
 
@@ -531,7 +554,7 @@ describe("npm-play package scripts - unit tests", () => {
         dispose: vi.fn()
       };
       vi.mocked(vscode.tests.createTestController).mockReturnValueOnce(controller as any);
-      return { controller, items, run, cancellation };
+      return { controller, items, run };
     }
 
     function mockContext(): vscode.ExtensionContext {
@@ -556,6 +579,43 @@ describe("npm-play package scripts - unit tests", () => {
           command: "npmPlay.launcher"
         });
         expect(item.show).toHaveBeenCalledOnce();
+      } finally {
+        context.subscriptions.forEach((subscription) => subscription.dispose());
+      }
+    });
+
+    it("suppresses run surfaces in Restricted Mode and refuses direct run and debug commands", async () => {
+      const context = mockContext();
+      Object.assign(vscode.workspace, { isTrusted: false });
+      (vscode as any).__setConfig("npmPlay.enableStatusBar", false);
+      (vscode as any).__setConfig("npmPlay.gutterIcon", "all");
+      activate(context);
+      try {
+        expect(vscode.workspace.findFiles).not.toHaveBeenCalled();
+        const command = (name: string) => vi.mocked(vscode.commands.registerCommand).mock.calls
+          .find(([id]) => id === name)![1];
+        const data = { fileUri: packageUri.toString(), cwd: "/repo", scriptName: "build" };
+        await command("npmPlay.runScript")(data);
+        await command("npmPlay.runScriptDebug")(data);
+        await command("npmPlay.rerunFromHistory")(data);
+        expect(vscode.tasks.executeTask).not.toHaveBeenCalled();
+        expect(vscode.window.showWarningMessage).toHaveBeenCalledTimes(3);
+
+        const provider = vi.mocked(vscode.languages.registerCodeLensProvider).mock.calls[0][1];
+        const document = { uri: packageUri, getText: () => packageJson } as vscode.TextDocument;
+        const token = new vscode.CancellationTokenSource().token;
+        expect(provider.provideCodeLenses(document, token)).toEqual([]);
+        const refresh = vi.fn();
+        provider.onDidChangeCodeLenses!(refresh);
+        Object.assign(vscode.workspace, { isTrusted: true });
+        vi.mocked(vscode.workspace.onDidGrantWorkspaceTrust).mock.calls.forEach(([listener]) => listener());
+        expect(refresh).toHaveBeenCalledOnce();
+        expect(vscode.workspace.findFiles).toHaveBeenCalled();
+
+        await command("npmPlay.runScript")({ ...data, scriptName: "--version" });
+        vi.mocked(fs.readFileSync).mockReturnValueOnce(packageJson);
+        await command("npmPlay.runScript")({ ...data, scriptName: "removed" });
+        expect(vscode.tasks.executeTask).not.toHaveBeenCalled();
       } finally {
         context.subscriptions.forEach((subscription) => subscription.dispose());
       }
@@ -741,7 +801,7 @@ describe("npm-play package scripts - unit tests", () => {
 
     it("runs through the existing task pipeline and reports pass, failure and declined confirmation", async () => {
       const context = mockContext();
-      const { controller, items, run, cancellation } = mockTestingController();
+      const { controller, items, run } = mockTestingController();
       (vscode as any).__setConfig("npmPlay.enableStatusBar", false);
       (vscode as any).__setConfig("npmPlay.gutterIcon", "all");
       (vscode as any).__setConfig("npmPlay.packageManager", "npm");
@@ -767,7 +827,7 @@ describe("npm-play package scripts - unit tests", () => {
         vi.mocked(vscode.tasks.executeTask).mockImplementationOnce(runTask(0)).mockImplementationOnce(runTask(2));
         await vi.waitFor(() => expect(items.size).toBe(3));
         const runProfile = controller.createRunProfile.mock.lastCall![2];
-        await runProfile({});
+        await runProfile({}, new vscode.CancellationTokenSource().token);
 
         const [build, test, clean] = items.values();
         expect(run.started.mock.calls).toEqual([[build], [test]]);
@@ -792,7 +852,8 @@ describe("npm-play package scripts - unit tests", () => {
           startProcess({ execution, processId: 1 });
           return execution;
         });
-        const secondRun = runProfile({ include: [build, test], exclude: [test] });
+        const cancellation = new vscode.CancellationTokenSource();
+        const secondRun = runProfile({ include: [build, test], exclude: [test] }, cancellation.token);
         await vi.waitFor(() => expect(run.started).toHaveBeenCalledTimes(3));
         cancellation.cancel();
         await secondRun;

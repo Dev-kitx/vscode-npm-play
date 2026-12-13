@@ -41,6 +41,7 @@ export class ScriptGutter implements vscode.Disposable {
       watcher.onDidChange(onFileChanged),
       watcher.onDidDelete(onFileChanged),
       vscode.workspace.onDidChangeWorkspaceFolders(() => this.requestRefresh()),
+      vscode.workspace.onDidGrantWorkspaceTrust(() => this.requestRefresh()),
       vscode.workspace.onDidChangeConfiguration((event) => {
         if (event.affectsConfiguration(GUTTER_SETTING)) this.requestRefresh();
       })
@@ -49,6 +50,7 @@ export class ScriptGutter implements vscode.Disposable {
   }
 
   private mode(): GutterMode {
+    if (!vscode.workspace.isTrusted) return "off";
     const setting = vscode.workspace.getConfiguration().get<string>(GUTTER_SETTING, "off");
     return setting === "all" || setting === "favorites" ? setting : "off";
   }
@@ -109,12 +111,16 @@ export class ScriptGutter implements vscode.Disposable {
   private createController(): vscode.TestController {
     const controller = vscode.tests.createTestController("npm-play", "npm-play Scripts");
     controller.createRunProfile("Run npm-play Script", vscode.TestRunProfileKind.Run,
-      (request) => this.run(controller, request), true);
+      (request, token) => this.run(controller, request, token), true);
     return controller;
   }
 
-  private async run(controller: vscode.TestController, request: vscode.TestRunRequest): Promise<void> {
+  private async run(controller: vscode.TestController, request: vscode.TestRunRequest, requestToken: vscode.CancellationToken): Promise<void> {
     const run = controller.createTestRun(request);
+    const cancellation = new vscode.CancellationTokenSource();
+    const tokens = [requestToken, run.token];
+    const listeners = tokens.map((token) => token.onCancellationRequested(() => cancellation.cancel()));
+    if (tokens.some((token) => token.isCancellationRequested)) cancellation.cancel();
     const items: vscode.TestItem[] = [];
     if (request.include) items.push(...request.include);
     else controller.items.forEach((item) => items.push(item));
@@ -124,12 +130,12 @@ export class ScriptGutter implements vscode.Disposable {
       for (const item of items) {
         if (excluded.has(item.id)) continue;
         const current = controller.items.get(item.id);
-        if (run.token.isCancellationRequested || !current?.uri) {
+        if (cancellation.token.isCancellationRequested || !current?.uri) {
           run.skipped(item);
           continue;
         }
         try {
-          const result = await this.runScript(current.uri, current.label, run.token, () => run.started(item));
+          const result = await this.runScript(current.uri, current.label, cancellation.token, () => run.started(item));
           if (result.exitCode === -1) run.skipped(item); // TestRun has no cancelled state.
           else if (result.exitCode === 0) run.passed(item, result.durationMs);
           else run.failed(item, new vscode.TestMessage(`Script exited with code ${result.exitCode}. See the task terminal for output.`), result.durationMs);
@@ -138,6 +144,8 @@ export class ScriptGutter implements vscode.Disposable {
         }
       }
     } finally {
+      listeners.forEach((listener) => listener.dispose());
+      cancellation.dispose();
       run.end();
     }
   }

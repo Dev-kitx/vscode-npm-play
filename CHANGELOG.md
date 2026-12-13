@@ -9,6 +9,8 @@ All notable changes to this project will be documented in this file.
 - Fixed script status and duration tracking when multiple scripts share a terminal.
 - Replace developer branding in command and Settings labels while keeping npm-play source labels, attribution, and existing IDs.
 - Toggle favorites from the package.json context menu. The line-number menu offers the action only on script lines.
+- Pass script names as literal task arguments and block script execution in untrusted workspaces.
+- Add the Marketplace icon, dependency notice, and installed-VSIX verification on Windows and Linux.
 
 
 

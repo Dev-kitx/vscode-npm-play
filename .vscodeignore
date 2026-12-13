@@ -1,8 +1,15 @@
 .vscode/**
+.gitignore
+.vscode-test/**
+.github/**
 src/**
 out/**
 tests/**
+scripts/**
 node_modules/**
+dist/*.vsix
+codecov.yml
+RELEASE.md
 esbuild.js
 vitest.config.ts
 tsconfig*.json
