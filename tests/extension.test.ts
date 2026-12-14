@@ -195,12 +195,14 @@ import * as vscode from "vscode";
 import { activate, __test__ } from "../src/extension";
 import { getScriptLocations } from "../src/scriptLocations";
 import { filterGutterScripts, ScriptGutter } from "../src/scriptGutter";
+import { watchScriptHistoryVisibility } from "../src/scriptHistoryVisibility";
 
 describe("npm-play package scripts - unit tests", () => {
   beforeEach(() => {
     (vscode as any).__clearConfig?.();
     Object.assign(vscode.workspace, { isTrusted: true });
     vi.clearAllMocks();
+    vi.mocked(vscode.workspace.findFiles).mockReset().mockResolvedValue([]);
   });
 
   describe("readJsonFile", () => {
@@ -522,6 +524,59 @@ describe("npm-play package scripts - unit tests", () => {
     });
   });
 
+  describe("Script History visibility", () => {
+    const manifest = vscode.Uri.file("/repo/packages/app/package.json");
+    const setContext = vi.mocked(vscode.commands.executeCommand);
+    const findFiles = vi.mocked(vscode.workspace.findFiles);
+
+    it("tracks workspace manifests on activation, creation, deletion and folder changes", async () => {
+      const visibility = watchScriptHistoryVisibility();
+      const watcher = vi.mocked(vscode.workspace.createFileSystemWatcher).mock.lastCall!;
+      const { value: events } = vi.mocked(vscode.workspace.createFileSystemWatcher).mock.results[0];
+      const onCreate = vi.mocked(events.onDidCreate).mock.lastCall![0];
+      const onDelete = vi.mocked(events.onDidDelete).mock.lastCall![0];
+      const onFoldersChanged = vi.mocked(vscode.workspace.onDidChangeWorkspaceFolders).mock.lastCall![0];
+      try {
+        expect(watcher).toEqual(["**/package.json", false, true, false]);
+        expect(findFiles).toHaveBeenCalledWith("**/package.json", "**/node_modules/**", 1);
+        await vi.waitFor(() => expect(setContext).toHaveBeenLastCalledWith("setContext", "npmPlay.hasPackageJson", false));
+
+        onCreate(vscode.Uri.file("/repo/node_modules/dependency/package.json"));
+        expect(findFiles).toHaveBeenCalledOnce();
+
+        findFiles.mockResolvedValueOnce([manifest]);
+        onCreate(manifest);
+        await vi.waitFor(() => expect(setContext).toHaveBeenLastCalledWith("setContext", "npmPlay.hasPackageJson", true));
+
+        onDelete(manifest);
+        await vi.waitFor(() => expect(setContext).toHaveBeenLastCalledWith("setContext", "npmPlay.hasPackageJson", false));
+
+        findFiles.mockResolvedValueOnce([manifest]);
+        onFoldersChanged({ added: [], removed: [] });
+        await vi.waitFor(() => expect(setContext).toHaveBeenLastCalledWith("setContext", "npmPlay.hasPackageJson", true));
+      } finally {
+        visibility.dispose();
+      }
+      expect(events.dispose).toHaveBeenCalledOnce();
+    });
+
+    it("does not restore the view from an older search after the last manifest is removed", async () => {
+      let finishInitialScan!: (value: vscode.Uri[]) => void;
+      findFiles.mockImplementationOnce(() => new Promise((resolve) => { finishInitialScan = resolve; }));
+      const visibility = watchScriptHistoryVisibility();
+      const { value: events } = vi.mocked(vscode.workspace.createFileSystemWatcher).mock.results[0];
+      try {
+        vi.mocked(events.onDidDelete).mock.lastCall![0](manifest);
+        await vi.waitFor(() => expect(setContext).toHaveBeenCalledWith("setContext", "npmPlay.hasPackageJson", false));
+        finishInitialScan([manifest]);
+        await Promise.resolve();
+        expect(setContext).toHaveBeenCalledOnce();
+      } finally {
+        visibility.dispose();
+      }
+    });
+  });
+
   describe("gutter scripts", () => {
     const packageUri = vscode.Uri.file("/repo/package.json");
     const packageJson = '{\n  "scripts": {\n    "build": "tsc",\n    "test": "vitest",\n    "clean": "echo clean"\n  }\n}';
@@ -591,7 +646,7 @@ describe("npm-play package scripts - unit tests", () => {
       (vscode as any).__setConfig("npmPlay.gutterIcon", "all");
       activate(context);
       try {
-        expect(vscode.workspace.findFiles).not.toHaveBeenCalled();
+        expect(vscode.workspace.findFiles).toHaveBeenCalledOnce(); // History checks for one manifest even in Restricted Mode.
         const command = (name: string) => vi.mocked(vscode.commands.registerCommand).mock.calls
           .find(([id]) => id === name)![1];
         const data = { fileUri: packageUri.toString(), cwd: "/repo", scriptName: "build" };
@@ -610,7 +665,7 @@ describe("npm-play package scripts - unit tests", () => {
         Object.assign(vscode.workspace, { isTrusted: true });
         vi.mocked(vscode.workspace.onDidGrantWorkspaceTrust).mock.calls.forEach(([listener]) => listener());
         expect(refresh).toHaveBeenCalledOnce();
-        expect(vscode.workspace.findFiles).toHaveBeenCalled();
+        expect(vscode.workspace.findFiles).toHaveBeenCalledWith("**/package.json", "**/node_modules/**", undefined, expect.anything());
 
         await command("npmPlay.runScript")({ ...data, scriptName: "--version" });
         vi.mocked(fs.readFileSync).mockReturnValueOnce(packageJson);
@@ -637,7 +692,7 @@ describe("npm-play package scripts - unit tests", () => {
       (vscode as any).__setConfig("npmPlay.enableStatusBar", false);
       activate(context);
       try {
-        expect(vscode.workspace.findFiles).not.toHaveBeenCalled();
+        expect(vscode.workspace.findFiles).toHaveBeenCalledOnce(); // History presence check only; no gutter discovery.
         expect(vscode.tests.createTestController).not.toHaveBeenCalled();
 
         vi.mocked(vscode.workspace.findFiles).mockResolvedValue([packageUri]);
@@ -806,7 +861,7 @@ describe("npm-play package scripts - unit tests", () => {
       (vscode as any).__setConfig("npmPlay.gutterIcon", "all");
       (vscode as any).__setConfig("npmPlay.packageManager", "npm");
       (vscode as any).__setConfig("npmPlay.terminalPerScript", false);
-      vi.mocked(vscode.workspace.findFiles).mockResolvedValueOnce([packageUri]);
+      vi.mocked(vscode.workspace.findFiles).mockResolvedValue([packageUri]);
       vi.mocked(vscode.workspace.fs.readFile).mockResolvedValueOnce(Buffer.from(packageJson));
       vi.mocked(fs.readFileSync).mockReturnValueOnce(packageJson).mockReturnValueOnce(packageJson).mockReturnValueOnce(packageJson);
       activate(context);

@@ -168,7 +168,8 @@
                 {
                     "id": "npmPlay.historyView",
                     "name": "Script History",
-                    "when": "workspaceContains:package.json"
+                    "icon": "$(history)",
+                    "when": "npmPlay.hasPackageJson"
                 }
             ]
         }

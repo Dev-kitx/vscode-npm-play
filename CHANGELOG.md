@@ -11,6 +11,7 @@ All notable changes to this project will be documented in this file.
 - Toggle favorites from the package.json context menu. The line-number menu offers the action only on script lines.
 - Pass script names as literal task arguments and block script execution in untrusted workspaces.
 - Add the Marketplace icon, dependency notice, and installed-VSIX verification on Windows and Linux.
+- Restore the Script History view in workspaces with a package.json and declare its view icon.
 
 
 

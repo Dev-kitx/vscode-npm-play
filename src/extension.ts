@@ -5,6 +5,7 @@ import { getScriptLocations } from "./scriptLocations";
 import { scriptRange } from "./scriptEditor";
 import { ScriptGutter, type RunResult } from "./scriptGutter";
 import { registerScriptFavoriteMenu } from "./scriptFavoriteMenu";
+import { watchScriptHistoryVisibility } from "./scriptHistoryVisibility";
 
 type PackageJson = { name?: string; scripts?: Record<string, string> };
 
@@ -800,7 +801,8 @@ export function activate(context: vscode.ExtensionContext) {
   historyProvider.setContext(context);
   context.subscriptions.push(historyProvider);
   context.subscriptions.push(
-    vscode.window.registerTreeDataProvider("npmPlay.historyView", historyProvider)
+    vscode.window.registerTreeDataProvider("npmPlay.historyView", historyProvider),
+    watchScriptHistoryVisibility()
   );
 
   const runner = new ScriptRunner(context, () => {
