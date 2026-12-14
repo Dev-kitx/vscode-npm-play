@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+
+## [v0.2.0] - 2026-12-14
+
+### ✨ Features
+
+- add gutter run buttons and right click add-to-favorites (#68) ([1af77e7](https://github.com/Dev-kitx/vscode-npm-play/commit/1af77e706dc8047899432083695690c460f683e3)) by @bmpenuelas
+
 ## [Unreleased]
 
 - Added `npmPlay.codeLens` to show or hide Run, status badge, and Debug CodeLens live. Run status and duration remain available on script hover.
