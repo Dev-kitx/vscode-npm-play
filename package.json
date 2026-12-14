@@ -2,7 +2,7 @@
     "name": "npm-scripts-play",
     "displayName": "npm Scripts Play ▶",
     "description": "Run and debug package.json scripts with CodeLens or gutter play buttons. Pin favorites and review run status and history.",
-    "version": "0.1.14",
+    "version": "0.2.0",
     "publisher": "Dev-kitx",
     "repository": {
         "type": "git",
