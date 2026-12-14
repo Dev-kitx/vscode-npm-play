@@ -1,7 +1,7 @@
 {
     "name": "npm-scripts-play",
     "displayName": "npm Scripts Play ▶",
-    "description": "Adds ▶ Run CodeLens actions for package.json scripts.",
+    "description": "Run and debug package.json scripts with CodeLens or gutter play buttons. Pin favorites and review run status and history.",
     "version": "0.1.14",
     "publisher": "Dev-kitx",
     "repository": {
@@ -19,34 +19,73 @@
         "Programming Languages"
     ],
     "activationEvents": [
-        "workspaceContains:package.json"
+        "workspaceContains:package.json",
+        "workspaceContains:**/package.json"
     ],
     "main": "./dist/extension.js",
+    "icon": "assets/icon.png",
+    "capabilities": {
+        "untrustedWorkspaces": {
+            "supported": "limited",
+            "description": "Package scripts can only run in a trusted workspace."
+        }
+    },
     "contributes": {
         "commands": [
             {
                 "command": "npmPlay.runScript",
-                "title": "Devkitx: Run package.json Script"
+                "category": "Package Scripts",
+                "title": "Run Script"
             },
             {
                 "command": "npmPlay.runScriptDebug",
-                "title": "Devkitx: Debug package.json Script"
+                "category": "Package Scripts",
+                "title": "Debug Script"
             },
             {
                 "command": "npmPlay.launcher",
-                "title": "Devkitx: Script Launcher"
+                "category": "Package Scripts",
+                "title": "Open Launcher"
             },
             {
                 "command": "npmPlay.togglePin",
-                "title": "Devkitx: Pin / Unpin Script"
+                "category": "Package Scripts",
+                "title": "Pin / Unpin Script"
+            },
+            {
+                "command": "npmPlay.toggleFavorite",
+                "title": "npm-play: toggle favorite"
             },
             {
                 "command": "npmPlay.rerunFromHistory",
-                "title": "Devkitx: Re-run Script from History"
+                "category": "Package Scripts",
+                "title": "Re-run Script from History"
             }
         ],
+        "menus": {
+            "editor/context": [
+                {
+                    "command": "npmPlay.toggleFavorite",
+                    "when": "resourceFilename == package.json",
+                    "group": "npmPlay"
+                }
+            ],
+            "editor/lineNumber/context": [
+                {
+                    "command": "npmPlay.toggleFavorite",
+                    "when": "resourceFilename == package.json && resource in npmPlay.favoriteManifest && editorLineNumber in npmPlay.favoriteScriptLines",
+                    "group": "npmPlay"
+                }
+            ],
+            "commandPalette": [
+                {
+                    "command": "npmPlay.toggleFavorite",
+                    "when": "false"
+                }
+            ]
+        },
         "configuration": {
-            "title": "Devkitx Script Runner",
+            "title": "Package Scripts",
             "properties": {
                 "npmPlay.packageManager": {
                     "type": "string",
@@ -59,6 +98,34 @@
                     "default": "auto",
                     "description": "Which package manager to use. 'auto' picks based on lock files."
                 },
+                "npmPlay.codeLens": {
+                    "type": "string",
+                    "enum": [
+                        "show",
+                        "hide"
+                    ],
+                    "enumDescriptions": [
+                        "Show inline Run, status, and optional Debug CodeLens.",
+                        "Hide all npm-play CodeLens. Run status remains available on hover."
+                    ],
+                    "default": "show",
+                    "description": "Control npm-play CodeLens above package.json scripts."
+                },
+                "npmPlay.gutterIcon": {
+                    "type": "string",
+                    "enum": [
+                        "off",
+                        "favorites",
+                        "all"
+                    ],
+                    "enumDescriptions": [
+                        "Do not add npm-play gutter icons or Testing entries.",
+                        "Show a run icon for pinned scripts only.",
+                        "Show a run icon for every package.json script."
+                    ],
+                    "default": "off",
+                    "description": "Control npm-play's native Testing gutter icons and Testing sidebar entries. Icons require testing.gutterEnabled."
+                },
                 "npmPlay.showDebugLens": {
                     "type": "boolean",
                     "default": false,
@@ -66,13 +133,18 @@
                 },
                 "npmPlay.terminalName": {
                     "type": "string",
-                    "default": "Devkitx Scripts",
-                    "description": "Name of the integrated terminal used to run scripts."
+                    "default": "npm-play Scripts",
+                    "description": "Task label in shared-terminal mode. Dedicated tasks use the script and package folder names."
                 },
                 "npmPlay.enableStatusBar": {
                     "type": "boolean",
                     "default": true,
-                    "description": "Show Devkitx ▶ status bar launcher."
+                    "description": "Show the package script launcher in the status bar."
+                },
+                "npmPlay.statusBarText": {
+                    "type": "string",
+                    "default": "npm-play ▶",
+                    "description": "Label for the package script launcher in the status bar."
                 },
                 "npmPlay.dangerConfirm": {
                     "type": "boolean",
@@ -96,7 +168,8 @@
                 {
                     "id": "npmPlay.historyView",
                     "name": "Script History",
-                    "when": "workspaceContains:package.json"
+                    "icon": "$(history)",
+                    "when": "npmPlay.hasPackageJson"
                 }
             ]
         }
@@ -105,6 +178,8 @@
         "typecheck": "tsc -p . --noEmit",
         "bundle": "node esbuild.js",
         "bundle:watch": "node esbuild.js --watch",
+        "package:vsix": "vsce package --no-dependencies --out dist/npm-play.vsix",
+        "test:vsix": "node scripts/test-vsix.cjs",
         "vscode:prepublish": "npm run typecheck && npm run bundle",
         "watch": "tsc -watch -p .",
         "test": "vitest run",
@@ -116,7 +191,10 @@
         "@types/node": "^26.6.11",
         "@types/vscode": "^1.146.0",
         "@vitest/coverage-v8": "^5.1.2",
+        "@vscode/test-electron": "^3.1.0",
+        "@vscode/vsce": "^4.1.1",
         "esbuild": "^0.28.2",
+        "jsonc-parser": "^3.3.1",
         "typescript": "^7.0.2",
         "vitest": "^5.1.2"
     },
@@ -129,6 +207,11 @@
         "dependency management",
         "dev tools"
     ],
+    "overrides": {
+        "@vscode/vsce": {
+            "minimatch": "^11.0.8"
+        }
+    },
     "author": "akashb",
     "license": "MIT",
     "galleryBanner": {

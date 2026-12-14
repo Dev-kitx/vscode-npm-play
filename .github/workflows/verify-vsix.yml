@@ -1,0 +1,36 @@
+name: Verify installed VSIX
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: npm test
+      - run: npm run package:vsix
+      - if: runner.os == 'Windows'
+        run: npm run test:vsix
+      - if: runner.os == 'Linux'
+        run: xvfb-run -a npm run test:vsix
+      - uses: actions/upload-artifact@v7
+        with:
+          name: npm-play-${{ matrix.os }}
+          path: dist/npm-play.vsix

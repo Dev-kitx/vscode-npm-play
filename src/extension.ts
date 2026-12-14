@@ -1,6 +1,11 @@
 import * as vscode from "vscode";
 import * as fs from "fs";
 import * as path from "path";
+import { getScriptLocations } from "./scriptLocations";
+import { scriptRange } from "./scriptEditor";
+import { ScriptGutter, type RunResult } from "./scriptGutter";
+import { registerScriptFavoriteMenu } from "./scriptFavoriteMenu";
+import { watchScriptHistoryVisibility } from "./scriptHistoryVisibility";
 
 type PackageJson = { name?: string; scripts?: Record<string, string> };
 
@@ -26,9 +31,6 @@ const STATE_PINNED = "npmPlay.pinned.v1"; // workspaceState (string[])
 const TASK_TYPE = "npmPlay";
 const STATS_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
 const STATS_MAX_ENTRIES = 200;
-
-// In-memory start times for duration tracking (session only, not persisted)
-const _taskStartTimes = new Map<ScriptKey, number>();
 
 function readJsonFile<T>(filePath: string): T | undefined {
   try {
@@ -174,39 +176,52 @@ function formatDuration(ms: number): string {
   return `${min}m${s > 0 ? ` ${s}s` : ""}`;
 }
 
-/** Args are intentionally NOT supported (user asked to remove). */
-function buildRunCommand(pm: "npm" | "yarn" | "pnpm", scriptName: string): string {
-  if (pm === "npm") return `npm run ${scriptName}`;
-  if (pm === "yarn") return `yarn ${scriptName}`;
-  return `pnpm ${scriptName}`;
+function canRunScriptName(name: string): boolean {
+  // VS Code still builds a shell command from the argument array. Reject
+  // shell syntax and option-like names even where platform quoting differs.
+  return /^[a-zA-Z0-9_.@]/.test(name) && !/[^a-zA-Z0-9_.@: /-]/.test(name) && name === name.trim();
 }
 
-/** Debug is "best effort" via NODE_OPTIONS; still no args support. */
-function buildDebugCommand(
-  pm: "npm" | "yarn" | "pnpm",
-  scriptName: string
-): string {
-  const debugPrefix =
-    process.platform === "win32"
-      ? `set NODE_OPTIONS=--inspect-brk && `
-      : `NODE_OPTIONS="--inspect-brk" `;
+function packageManagerExecutable(pm: string, platform = process.platform, searchPath = process.env.PATH ?? ""): string {
+  if (platform !== "win32") return pm;
+  // PowerShell can prefer npm.ps1 (or the equivalent Corepack shim) and
+  // reject it under its execution policy. Use the existing .exe or .cmd.
+  for (const dir of searchPath.split(path.win32.delimiter).filter(Boolean)) {
+    for (const extension of [".exe", ".cmd"]) {
+      if (fs.existsSync(path.win32.join(dir, pm + extension))) return pm + extension;
+    }
+  }
+  return pm + ".cmd";
+}
 
-  return debugPrefix + buildRunCommand(pm, scriptName);
+function createScriptExecution(
+  cwd: string,
+  pm: "npm" | "yarn" | "pnpm",
+  scriptName: string,
+  debug: boolean
+): vscode.ShellExecution {
+  return new vscode.ShellExecution(packageManagerExecutable(pm), [
+    "run",
+    { value: scriptName, quoting: vscode.ShellQuoting.Strong }
+  ], {
+    cwd,
+    ...(debug ? { env: { NODE_OPTIONS: "--inspect-brk" } } : {})
+  });
 }
 
 function makeTask(
   cwd: string,
   label: string,
-  commandLine: string,
-  perScriptTerminal: boolean
+  execution: vscode.ShellExecution,
+  perScriptTerminal: boolean,
+  scriptName?: string
 ): vscode.Task {
   const definition: vscode.TaskDefinition = {
     type: TASK_TYPE,
     cwd,
-    label
+    label,
+    scriptName
   };
-
-  const exec = new vscode.ShellExecution(commandLine, { cwd });
 
   const wsFolder =
     vscode.workspace.getWorkspaceFolder(vscode.Uri.file(cwd)) ?? undefined;
@@ -215,8 +230,8 @@ function makeTask(
     definition,
     wsFolder ?? vscode.TaskScope.Workspace,
     label,
-    "Devkitx Script Runner",
-    exec
+    "Package Script Runner",
+    execution
   );
 
   task.presentationOptions = {
@@ -246,15 +261,50 @@ async function confirmDanger(scriptName: string): Promise<boolean> {
   return pick === "Run";
 }
 
-class PackageJsonScriptsCodeLensProvider implements vscode.CodeLensProvider, vscode.Disposable {
+function codeLensesShown(): boolean {
+  return vscode.workspace.getConfiguration().get<string>("npmPlay.codeLens", "show") !== "hide";
+}
+
+function statusBadge(st?: ScriptRunStatus): string {
+  return st?.running ? "●"
+    : st?.lastExitCode === 0 ? "✔"
+    : st?.lastExitCode === -1 ? "⊘"
+    : typeof st?.lastExitCode === "number" ? "✖"
+    : "";
+}
+
+function scriptTooltip(name: string, cmd: string, st?: ScriptRunStatus): vscode.MarkdownString {
+  const result = st?.running ? "running"
+    : st?.lastExitCode === 0 ? "last: success"
+    : st?.lastExitCode === -1 ? "last: cancelled"
+    : typeof st?.lastExitCode === "number" ? `last: fail (${st.lastExitCode})`
+    : "last: unknown";
+  const tooltip = new vscode.MarkdownString([
+    `**${name}**`,
+    "",
+    `\`${cmd}\``,
+    "",
+    `**Status:** ${[statusBadge(st), result].filter(Boolean).join(" ")}`,
+    `**Last run:** ${formatWhen(st?.lastRunAt)}`,
+    `**Run count:** ${st?.runCount ?? 0}`,
+    ...(typeof st?.lastDurationMs === "number" ? [`**Duration:** ${formatDuration(st.lastDurationMs)}`] : [])
+  ].join("\n"));
+  tooltip.isTrusted = false;
+  return tooltip;
+}
+
+class PackageJsonScriptsCodeLensProvider implements vscode.CodeLensProvider, vscode.HoverProvider, vscode.Disposable {
   private readonly _onDidChangeCodeLenses = new vscode.EventEmitter<void>();
   public readonly onDidChangeCodeLenses = this._onDidChangeCodeLenses.event;
   private readonly _watcher: vscode.FileSystemWatcher;
   private readonly _configListener: vscode.Disposable;
+  private readonly _trustListener: vscode.Disposable;
 
   constructor() {
+    this._trustListener = vscode.workspace.onDidGrantWorkspaceTrust(() => this._onDidChangeCodeLenses.fire());
     this._configListener = vscode.workspace.onDidChangeConfiguration((e) => {
       if (
+        e.affectsConfiguration("npmPlay.codeLens") ||
         e.affectsConfiguration("npmPlay.packageManager") ||
         e.affectsConfiguration("npmPlay.showDebugLens") ||
         e.affectsConfiguration("npmPlay.dangerConfirm") ||
@@ -273,6 +323,7 @@ class PackageJsonScriptsCodeLensProvider implements vscode.CodeLensProvider, vsc
   dispose() {
     this._watcher.dispose();
     this._configListener.dispose();
+    this._trustListener.dispose();
     this._onDidChangeCodeLenses.dispose();
   }
 
@@ -280,7 +331,7 @@ class PackageJsonScriptsCodeLensProvider implements vscode.CodeLensProvider, vsc
     document: vscode.TextDocument,
     token: vscode.CancellationToken
   ): vscode.CodeLens[] {
-    if (token.isCancellationRequested) return [];
+    if (token.isCancellationRequested || !vscode.workspace.isTrusted || !codeLensesShown()) return [];
 
     const filePath = document.uri.fsPath;
     const cwd = path.dirname(filePath);
@@ -293,7 +344,6 @@ class PackageJsonScriptsCodeLensProvider implements vscode.CodeLensProvider, vsc
       .getConfiguration()
       .get<boolean>("npmPlay.showDebugLens", false);
 
-    const text = document.getText();
     const lenses: vscode.CodeLens[] = [];
 
     // Status map (for badges + tooltips)
@@ -304,66 +354,24 @@ class PackageJsonScriptsCodeLensProvider implements vscode.CodeLensProvider, vsc
         )
       : {}) as Record<ScriptKey, ScriptRunStatus>;
 
-    for (const [name, cmd] of Object.entries(scripts)) {
-      const line = findScriptKeyLine(text, name);
-      const range =
-        line !== undefined
-          ? new vscode.Range(
-              new vscode.Position(line, 0),
-              new vscode.Position(line, 0)
-            )
-          : new vscode.Range(
-              new vscode.Position(0, 0),
-              new vscode.Position(0, 0)
-            );
+    for (const location of getScriptLocations(document.getText())) {
+      const { name } = location;
+      if (!Object.prototype.hasOwnProperty.call(scripts, name)) continue;
+      const cmd = scripts[name];
+      if (typeof cmd !== "string") continue;
+      const range = scriptRange(location);
 
       const key = makeScriptKey(cwd, name);
       const st = map[key];
 
-      const badge = st?.running
-        ? "●"
-        : st?.lastExitCode === 0
-        ? "✔"
-        : st?.lastExitCode === -1
-        ? "⊘"
-        : typeof st?.lastExitCode === "number"
-        ? "✖"
-        : "";
+      const badge = statusBadge(st);
 
       const durationStr =
         badge && typeof st?.lastDurationMs === "number"
           ? ` ${formatDuration(st.lastDurationMs)}`
           : "";
 
-      const runCount = st?.runCount ?? 0;
-      const lastRun = formatWhen(st?.lastRunAt);
-      const lastResult = st?.running
-        ? "running"
-        : st?.lastExitCode === 0
-        ? "last: success"
-        : st?.lastExitCode === -1
-        ? "last: cancelled"
-        : typeof st?.lastExitCode === "number"
-        ? `last: fail (${st.lastExitCode})`
-        : "last: unknown";
-
-      const tooltipLines = [
-        `**${name}**`,
-        "",
-        `\`${cmd}\``,
-        "",
-        `**Status:** ${lastResult}`,
-        `**Last run:** ${lastRun}`,
-        `**Run count:** ${runCount}`
-      ];
-      if (typeof st?.lastDurationMs === "number") {
-        tooltipLines.push(`**Duration:** ${formatDuration(st.lastDurationMs)}`);
-      }
-
-      const tooltip = new vscode.MarkdownString(
-        tooltipLines.filter(Boolean).join("\n")
-      );
-      tooltip.isTrusted = false;
+      const tooltip = scriptTooltip(name, cmd, st);
 
       const data: ScriptLensData = {
         fileUri: document.uri.toString(),
@@ -398,6 +406,19 @@ class PackageJsonScriptsCodeLensProvider implements vscode.CodeLensProvider, vsc
     return lenses;
   }
 
+  provideHover(document: vscode.TextDocument, position: vscode.Position, token: vscode.CancellationToken): vscode.Hover | undefined {
+    if (token.isCancellationRequested || (vscode.workspace.isTrusted && codeLensesShown()) || !this._context) return;
+    const location = getScriptLocations(document.getText()).find(({ line, column, keyLength }) =>
+      position.line === line && position.character >= column && position.character < column + keyLength
+    );
+    if (!location) return;
+
+    const { name, command } = location;
+    const key = makeScriptKey(path.dirname(document.uri.fsPath), name);
+    const status = loadStatsMap(this._context)[key];
+    return new vscode.Hover(scriptTooltip(name, command, status), scriptRange(location));
+  }
+
   private _context?: vscode.ExtensionContext;
   public setContext(ctx: vscode.ExtensionContext) {
     this._context = ctx;
@@ -415,15 +436,7 @@ class HistoryItem extends vscode.TreeItem {
   ) {
     super(scriptName, vscode.TreeItemCollapsibleState.None);
 
-    const badge = status.running
-      ? "●"
-      : status.lastExitCode === 0
-      ? "✔"
-      : status.lastExitCode === -1
-      ? "⊘"
-      : typeof status.lastExitCode === "number"
-      ? "✖"
-      : "○";
+    const badge = statusBadge(status) || "○";
 
     const dur =
       typeof status.lastDurationMs === "number"
@@ -504,68 +517,141 @@ class ScriptHistoryProvider
   }
 }
 
-// ---- Line finder ----
-
-function findScriptKeyLine(fileText: string, scriptName: string): number | undefined {
-  // Anchor search to after the "scripts" key to avoid false matches elsewhere in the file
-  const scriptsIdx = fileText.indexOf('"scripts"');
-  if (scriptsIdx < 0) return undefined;
-
-  const needle = `"${scriptName}"`;
-  const idx = fileText.indexOf(needle, scriptsIdx);
-  if (idx < 0) return undefined;
-
-  let line = 0;
-  for (let i = 0; i < idx; i++) {
-    if (fileText.charCodeAt(i) === 10) line++; // '\n'
-  }
-  return line;
-}
-
 // ---- Command handlers ----
 
-async function runScript(
-  context: vscode.ExtensionContext,
-  cwd: string,
-  scriptName: string,
-  scriptCmd?: string,
-  debug?: boolean
-): Promise<void> {
-  const pm = getConfiguredPackageManager(cwd);
+type RunOptions = { token: vscode.CancellationToken; started: () => void };
+type PendingRun = {
+  scriptName: string;
+  startTime: number;
+  exitCode?: number;
+  options?: RunOptions;
+  resolve: (result: RunResult) => void;
+};
 
-  if (isDangerous(scriptName, scriptCmd)) {
-    const ok = await confirmDanger(scriptName);
-    if (!ok) return;
+class ScriptRunner implements vscode.Disposable {
+  private readonly pending = new Map<ScriptKey, PendingRun>();
+  private readonly subscriptions: vscode.Disposable[];
+
+  constructor(private readonly context: vscode.ExtensionContext, private readonly refresh: () => void) {
+    this.subscriptions = [
+      vscode.tasks.onDidStartTaskProcess(({ execution }) => {
+        const key = this.taskKey(execution.task);
+        if (key) this.pending.get(key)?.options?.started();
+      }),
+      vscode.tasks.onDidEndTaskProcess(({ execution, exitCode }) => {
+        const key = this.taskKey(execution.task);
+        const pending = key && this.pending.get(key);
+        if (pending) pending.exitCode = exitCode;
+      }),
+      vscode.tasks.onDidEndTask(({ execution }) => {
+        // A task can end without a process event (e.g. launch was cancelled).
+        const key = this.taskKey(execution.task);
+        if (key) this.finish(key, this.pending.get(key)?.exitCode ?? -1);
+      })
+    ];
   }
 
-  const perScriptTerminal = vscode.workspace
-    .getConfiguration()
-    .get<boolean>("npmPlay.terminalPerScript", true);
+  private taskKey({ definition }: vscode.Task): ScriptKey | undefined {
+    const { type, cwd, scriptName } = definition;
+    if (type === TASK_TYPE && typeof cwd === "string" && typeof scriptName === "string") {
+      return makeScriptKey(cwd, scriptName);
+    }
+  }
 
-  const cmdLine = debug
-    ? buildDebugCommand(pm, scriptName)
-    : buildRunCommand(pm, scriptName);
+  async runScript({ cwd, scriptName }: ScriptLensData, debug = false, options?: RunOptions): Promise<RunResult> {
+    if (options?.token.isCancellationRequested) return { exitCode: -1 };
+    if (!vscode.workspace.isTrusted) {
+      void vscode.window.showWarningMessage("npm-play: Trust this workspace before running package scripts.");
+      return { exitCode: -1 };
+    }
 
-  const folderName = path.basename(cwd);
-  const label = perScriptTerminal
-    ? `npm-play: ${scriptName} (${folderName})`
-    : `npm-play Scripts`;
+    if (!canRunScriptName(scriptName)) {
+      void vscode.window.showWarningMessage("npm-play: This script name cannot be passed safely to the shell.");
+      return { exitCode: -1 };
+    }
 
-  const task = makeTask(cwd, label, cmdLine, perScriptTerminal);
+    // Use the current saved command, including for runs launched from history or Testing.
+    const scripts = readJsonFile<PackageJson>(path.join(cwd, "package.json"))?.scripts;
+    const savedCommand = scripts && Object.prototype.hasOwnProperty.call(scripts, scriptName) ? scripts[scriptName] : undefined;
+    if (typeof savedCommand !== "string") {
+      void vscode.window.showWarningMessage(`npm-play: "${scriptName}" is not a script in the saved package.json.`);
+      return { exitCode: -1 };
+    }
+    const pm = getConfiguredPackageManager(cwd);
+    if (isDangerous(scriptName, savedCommand) && !(await confirmDanger(scriptName))) {
+      return { exitCode: -1 };
+    }
 
-  const key = makeScriptKey(cwd, scriptName);
-  const map = loadStatsMap(context);
-  const st = getOrInitStatus(map, key);
-  st.running = true;
-  st.runCount = (st.runCount ?? 0) + 1;
-  st.lastRunAt = Date.now();
-  _taskStartTimes.set(key, Date.now()); // record start for duration tracking
-  await saveStatsMap(context, map);
+    const key = makeScriptKey(cwd, scriptName);
+    if (options?.token.isCancellationRequested || this.pending.has(key)) return { exitCode: -1 };
 
-  await vscode.tasks.executeTask(task);
+    const config = vscode.workspace.getConfiguration();
+    const perScriptTerminal = config.get<boolean>("npmPlay.terminalPerScript", true);
+    const label = perScriptTerminal
+      ? `npm-play: ${scriptName} (${path.basename(cwd)})`
+      : config.get<string>("npmPlay.terminalName", "npm-play Scripts");
+    const task = makeTask(cwd, label, createScriptExecution(cwd, pm, scriptName, debug), perScriptTerminal, scriptName);
+
+    const map = loadStatsMap(this.context);
+    const st = getOrInitStatus(map, key);
+    const startTime = Date.now();
+    st.running = true;
+    st.runCount = (st.runCount ?? 0) + 1;
+    st.lastRunAt = startTime;
+    const completion = new Promise<RunResult>((resolve) => this.pending.set(key, { scriptName, startTime, options, resolve }));
+
+    let cancellation: vscode.Disposable | undefined;
+    try {
+      await saveStatsMap(this.context, map);
+      this.refresh();
+      if (options?.token.isCancellationRequested) {
+        this.finish(key, -1);
+      } else {
+        const execution = await vscode.tasks.executeTask(task);
+        cancellation = options?.token.onCancellationRequested(() => execution.terminate());
+        if (options?.token.isCancellationRequested && this.pending.has(key)) execution.terminate();
+      }
+      return await completion;
+    } catch (error) {
+      this.finish(key, 1);
+      throw error;
+    } finally {
+      cancellation?.dispose();
+    }
+  }
+
+  private finish(key: ScriptKey, code: number): void {
+    const pending = this.pending.get(key);
+    if (!pending) return;
+    this.pending.delete(key);
+    const exitCode = pending.options?.token.isCancellationRequested ? -1 : code;
+    const durationMs = Date.now() - pending.startTime;
+    const map = loadStatsMap(this.context);
+    const st = getOrInitStatus(map, key);
+    st.running = false;
+    st.lastExitCode = exitCode;
+    st.lastRunAt = Date.now();
+    st.lastDurationMs = durationMs;
+    void saveStatsMap(this.context, map)
+      .catch((error) => console.error("npm-play: Cannot save script status", error))
+      .then(() => {
+        this.refresh();
+        const notifyAfterMs = vscode.workspace.getConfiguration().get<number>("npmPlay.notifyAfterMs", 0);
+        if (notifyAfterMs > 0 && durationMs >= notifyAfterMs) {
+          void vscode.window.showInformationMessage(
+            `npm-play: "${pending.scriptName}" finished ${statusBadge(st)} in ${formatDuration(durationMs)}`
+          );
+        }
+        pending.resolve({ exitCode, durationMs });
+      });
+  }
+
+  dispose(): void {
+    this.subscriptions.forEach((subscription) => subscription.dispose());
+  }
 }
 
-async function runLauncher(context: vscode.ExtensionContext): Promise<void> {
+async function runLauncher(context: vscode.ExtensionContext, runner: ScriptRunner): Promise<void> {
   const files = await vscode.workspace.findFiles(
     "**/package.json",
     "**/node_modules/**",
@@ -637,16 +723,21 @@ async function runLauncher(context: vscode.ExtensionContext): Promise<void> {
 
   if (!pick?.data) return;
 
-  await runScript(
-    context,
-    pick.data.cwd,
-    pick.data.scriptName,
-    pick.data.scriptCmd,
-    false
+  await runner.runScript(pick.data);
+}
+
+async function toggleFavorite(context: vscode.ExtensionContext, cwd: string, scriptName: string): Promise<void> {
+  const pinned = loadPinnedSet(context);
+  const key = makeScriptKey(cwd, scriptName);
+  const wasPinned = pinned.delete(key);
+  if (!wasPinned) pinned.add(key);
+  await savePinnedSet(context, pinned);
+  void vscode.window.showInformationMessage(
+    wasPinned ? `npm-play: Unpinned "${scriptName}"` : `npm-play: Pinned "${scriptName}" ⭐`
   );
 }
 
-async function togglePin(context: vscode.ExtensionContext): Promise<void> {
+async function togglePin(context: vscode.ExtensionContext): Promise<boolean> {
   const files = await vscode.workspace.findFiles(
     "**/package.json",
     "**/node_modules/**",
@@ -655,7 +746,7 @@ async function togglePin(context: vscode.ExtensionContext): Promise<void> {
 
   const pinned = loadPinnedSet(context);
 
-  type PinItem = vscode.QuickPickItem & { key: ScriptKey; data: ScriptLensData };
+  type PinItem = vscode.QuickPickItem & { data: ScriptLensData };
   const items: PinItem[] = [];
 
   for (const uri of files) {
@@ -671,7 +762,6 @@ async function togglePin(context: vscode.ExtensionContext): Promise<void> {
         label: `${pinned.has(key) ? "⭐" : "☆"}  ${name}`,
         description: vscode.workspace.asRelativePath(uri),
         detail: cmd,
-        key,
         data: { fileUri: uri.toString(), cwd, scriptName: name, scriptCmd: cmd }
       });
     }
@@ -679,7 +769,7 @@ async function togglePin(context: vscode.ExtensionContext): Promise<void> {
 
   if (items.length === 0) {
     vscode.window.showInformationMessage("No scripts found.");
-    return;
+    return false;
   }
 
   const pick = await vscode.window.showQuickPick(items, {
@@ -688,17 +778,10 @@ async function togglePin(context: vscode.ExtensionContext): Promise<void> {
     matchOnDetail: true
   });
 
-  if (!pick) return;
+  if (!pick) return false;
 
-  if (pinned.has(pick.key)) {
-    pinned.delete(pick.key);
-    vscode.window.showInformationMessage(`npm-play: Unpinned "${pick.data.scriptName}"`);
-  } else {
-    pinned.add(pick.key);
-    vscode.window.showInformationMessage(`npm-play: Pinned "${pick.data.scriptName}" ⭐`);
-  }
-
-  await savePinnedSet(context, pinned);
+  await toggleFavorite(context, pick.data.cwd, pick.data.scriptName);
+  return true;
 }
 
 // ---- Extension lifecycle ----
@@ -708,94 +791,45 @@ export function activate(context: vscode.ExtensionContext) {
   provider.setContext(context);
   context.subscriptions.push(provider); // ensures watcher + listeners are disposed on deactivation
 
+  const packageJsonSelector = { language: "json", pattern: "**/package.json" };
   context.subscriptions.push(
-    vscode.languages.registerCodeLensProvider(
-      { language: "json", pattern: "**/package.json" },
-      provider
-    )
+    vscode.languages.registerCodeLensProvider(packageJsonSelector, provider),
+    vscode.languages.registerHoverProvider(packageJsonSelector, provider)
   );
 
   const historyProvider = new ScriptHistoryProvider();
   historyProvider.setContext(context);
   context.subscriptions.push(historyProvider);
   context.subscriptions.push(
-    vscode.window.registerTreeDataProvider("npmPlay.historyView", historyProvider)
+    vscode.window.registerTreeDataProvider("npmPlay.historyView", historyProvider),
+    watchScriptHistoryVisibility()
   );
 
-  // Task lifecycle: update badges + history
-  context.subscriptions.push(
-    vscode.tasks.onDidStartTaskProcess(async (e) => {
-      const t = e.execution.task;
-      if (t.definition?.type !== TASK_TYPE) return;
-      provider.setContext(context);
-      historyProvider.refresh();
-    }),
-
-    vscode.tasks.onDidEndTaskProcess(async (e) => {
-      const t = e.execution.task;
-      if (t.definition?.type !== TASK_TYPE) return;
-
-      const def = t.definition as any;
-      const cwd: string | undefined = def.cwd;
-      const label: string | undefined = def.label;
-
-      if (!cwd || !label) {
-        provider.setContext(context);
-        historyProvider.refresh();
-        return;
-      }
-
-      // Extract script name from label "npm-play: <script> (<folder>)"
-      let scriptName = label;
-      const m = label.match(/^npm-play:\s(.+?)\s\(/);
-      if (m?.[1]) scriptName = m[1];
-
-      const key = makeScriptKey(cwd, scriptName);
-      const map = loadStatsMap(context);
-      const st = getOrInitStatus(map, key);
-
-      st.running = false;
-      // -1 = cancelled/killed; undefined exit means process was terminated externally
-      st.lastExitCode = typeof e.exitCode === "number" ? e.exitCode : -1;
-      st.lastRunAt = Date.now();
-
-      // Compute duration from the in-memory start time
-      const startTime = _taskStartTimes.get(key);
-      if (startTime !== undefined) {
-        st.lastDurationMs = Date.now() - startTime;
-        _taskStartTimes.delete(key);
-      }
-
-      await saveStatsMap(context, map);
-      provider.setContext(context);
-      historyProvider.refresh();
-
-      // Notify if the script ran longer than the configured threshold
-      const notifyAfterMs = vscode.workspace
-        .getConfiguration()
-        .get<number>("npmPlay.notifyAfterMs", 0);
-      if (notifyAfterMs > 0 && (st.lastDurationMs ?? 0) >= notifyAfterMs) {
-        const icon =
-          st.lastExitCode === 0 ? "✔" : st.lastExitCode === -1 ? "⊘" : "✖";
-        const dur =
-          st.lastDurationMs !== undefined
-            ? formatDuration(st.lastDurationMs)
-            : "unknown duration";
-        vscode.window.showInformationMessage(
-          `npm-play: "${scriptName}" finished ${icon} in ${dur}`
-        );
-      }
-    })
+  const runner = new ScriptRunner(context, () => {
+    provider.setContext(context);
+    historyProvider.refresh();
+  });
+  const gutter = new ScriptGutter(
+    () => {
+      const pinned = loadPinnedSet(context);
+      return (cwd, scriptName) => pinned.has(makeScriptKey(cwd, scriptName));
+    },
+    (uri, scriptName, token, started) => runner.runScript(
+      { fileUri: uri.toString(), cwd: path.dirname(uri.fsPath), scriptName },
+      false, { token, started }
+    )
   );
+  context.subscriptions.push(runner, gutter, ...registerScriptFavoriteMenu(async (uri, name) => {
+    await toggleFavorite(context, path.dirname(uri.fsPath), name);
+    gutter.requestRefresh();
+  }));
 
   context.subscriptions.push(
     vscode.commands.registerCommand(
       "npmPlay.runScript",
       async (data: ScriptLensData) => {
         if (!data?.cwd || !data?.scriptName) return;
-        await runScript(context, data.cwd, data.scriptName, data.scriptCmd, false);
-        provider.setContext(context);
-        historyProvider.refresh();
+        await runner.runScript(data);
       }
     ),
 
@@ -803,27 +837,23 @@ export function activate(context: vscode.ExtensionContext) {
       "npmPlay.runScriptDebug",
       async (data: ScriptLensData) => {
         if (!data?.cwd || !data?.scriptName) return;
-        await runScript(context, data.cwd, data.scriptName, data.scriptCmd, true);
-        provider.setContext(context);
-        historyProvider.refresh();
+        await runner.runScript(data, true);
       }
     ),
 
     vscode.commands.registerCommand("npmPlay.launcher", async () => {
-      await runLauncher(context);
+      await runLauncher(context, runner);
     }),
 
     vscode.commands.registerCommand("npmPlay.togglePin", async () => {
-      await togglePin(context);
+      if (await togglePin(context)) gutter.requestRefresh();
     }),
 
     vscode.commands.registerCommand(
       "npmPlay.rerunFromHistory",
       async (data: ScriptLensData) => {
         if (!data?.cwd || !data?.scriptName) return;
-        await runScript(context, data.cwd, data.scriptName, data.scriptCmd, false);
-        provider.setContext(context);
-        historyProvider.refresh();
+        await runner.runScript(data);
       }
     )
   );
@@ -843,6 +873,7 @@ export function activate(context: vscode.ExtensionContext) {
       .getConfiguration()
       .get<string>("npmPlay.statusBarText", "npm-play ▶");
 
+    item.name = "Package Script Launcher";
     item.text = statusText;
     item.tooltip = "npm-play: Script Launcher";
     item.command = "npmPlay.launcher";
@@ -869,9 +900,9 @@ export const __test__ = {
   isDangerous,
   formatWhen,
   formatDuration,
-  buildRunCommand,
-  buildDebugCommand,
-  findScriptKeyLine,
+  canRunScriptName,
+  packageManagerExecutable,
+  createScriptExecution,
   makeTask,
   confirmDanger,
   PackageJsonScriptsCodeLensProvider,

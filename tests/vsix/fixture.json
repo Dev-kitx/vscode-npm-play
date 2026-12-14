@@ -1,0 +1,9 @@
+{
+  "name": "package-scripts-demo",
+  "private": true,
+  "scripts": {
+    "build preview": "node -p \"'Build finished'\"",
+    "test:fail": "node -e \"process.exit(7)\"",
+    "watch": "node -e \"setTimeout(() => {}, 30000)\""
+  }
+}
