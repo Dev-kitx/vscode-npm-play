@@ -46,7 +46,7 @@ jobs:
 
       # --- Auto-fix: Dependabot push OR Dependabot pull_request ---
       - name: Fix engines.vscode (Dependabot)
-        if: steps.check.outputs.in_sync == 'false' && (github.event_name == 'push' || startsWith(github.head_ref, 'dependabot/'))
+        if: steps.check.outputs.in_sync == 'false' && (github.event_name == 'push' || startsWith(github.head_ref, 'dependabot'))
         run: |
           node - <<'JS'
           const fs = require('fs');
@@ -63,7 +63,7 @@ jobs:
 
       # --- pull_request from a human: fail so the author knows to fix it ---
       - name: Fail if out of sync
-        if: steps.check.outputs.in_sync == 'false' && github.event_name == 'pull_request' && !startsWith(github.head_ref, 'dependabot/')
+        if: steps.check.outputs.in_sync == 'false' && github.event_name == 'pull_request' && !startsWith(github.head_ref, 'dependabot')
         run: |
           echo "❌ engines.vscode must match @types/vscode in devDependencies."
           echo "   @types/vscode = ${{ steps.check.outputs.types_vscode }}"
