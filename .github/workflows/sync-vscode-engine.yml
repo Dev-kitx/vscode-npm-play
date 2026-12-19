@@ -44,9 +44,9 @@ jobs:
             echo "types_vscode=$TYPES" >> "$GITHUB_OUTPUT"
           fi
 
-      # --- push event (Dependabot): auto-commit the fix ---
-      - name: Fix engines.vscode
-        if: github.event_name == 'push' && steps.check.outputs.in_sync == 'false'
+      # --- Auto-fix: Dependabot push OR Dependabot pull_request ---
+      - name: Fix engines.vscode (Dependabot)
+        if: steps.check.outputs.in_sync == 'false' && (github.event_name == 'push' || startsWith(github.head_ref, 'dependabot/'))
         run: |
           node - <<'JS'
           const fs = require('fs');
@@ -61,9 +61,9 @@ jobs:
           git commit -m "chore: sync engines.vscode with @types/vscode (${{ steps.check.outputs.types_vscode }})"
           git push
 
-      # --- pull_request event: fail so the author knows to fix it ---
+      # --- pull_request from a human: fail so the author knows to fix it ---
       - name: Fail if out of sync
-        if: github.event_name == 'pull_request' && steps.check.outputs.in_sync == 'false'
+        if: steps.check.outputs.in_sync == 'false' && github.event_name == 'pull_request' && !startsWith(github.head_ref, 'dependabot/')
         run: |
           echo "❌ engines.vscode must match @types/vscode in devDependencies."
           echo "   @types/vscode = ${{ steps.check.outputs.types_vscode }}"
