@@ -1,0 +1,71 @@
+name: Sync engines.vscode
+
+on:
+  # Auto-fix on Dependabot branch pushes to package.json
+  push:
+    branches:
+      - "dependabot/**"
+    paths:
+      - "package.json"
+
+  # Check-only on all PRs touching package.json
+  pull_request:
+    branches:
+      - main
+    paths:
+      - "package.json"
+
+jobs:
+  sync:
+    name: Sync engines.vscode with @types/vscode
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # On push (Dependabot branches) check out the branch so we can commit back.
+          # On pull_request the default ref is fine.
+          ref: ${{ github.head_ref || github.ref }}
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Check versions
+        id: check
+        run: |
+          TYPES=$(node -p "require('./package.json').devDependencies['@types/vscode'] ?? ''")
+          ENGINES=$(node -p "require('./package.json').engines?.vscode ?? ''")
+          echo "types_vscode=$TYPES"
+          echo "engines_vscode=$ENGINES"
+          if [ "$TYPES" = "$ENGINES" ]; then
+            echo "in_sync=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "in_sync=false" >> "$GITHUB_OUTPUT"
+            echo "types_vscode=$TYPES" >> "$GITHUB_OUTPUT"
+          fi
+
+      # --- push event (Dependabot): auto-commit the fix ---
+      - name: Fix engines.vscode
+        if: github.event_name == 'push' && steps.check.outputs.in_sync == 'false'
+        run: |
+          node - <<'JS'
+          const fs = require('fs');
+          const pkg = JSON.parse(fs.readFileSync('package.json', 'utf8'));
+          pkg.engines = pkg.engines ?? {};
+          pkg.engines.vscode = pkg.devDependencies['@types/vscode'];
+          fs.writeFileSync('package.json', JSON.stringify(pkg, null, 4) + '\n');
+          JS
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add package.json
+          git commit -m "chore: sync engines.vscode with @types/vscode (${{ steps.check.outputs.types_vscode }})"
+          git push
+
+      # --- pull_request event: fail so the author knows to fix it ---
+      - name: Fail if out of sync
+        if: github.event_name == 'pull_request' && steps.check.outputs.in_sync == 'false'
+        run: |
+          echo "❌ engines.vscode must match @types/vscode in devDependencies."
+          echo "   @types/vscode = ${{ steps.check.outputs.types_vscode }}"
+          echo "   engines.vscode is different — please update it to match."
+          exit 1
