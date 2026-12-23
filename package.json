@@ -13,7 +13,7 @@
     },
     "homepage": "https://github.com/Dev-kitx/vscode-npm-play#readme",
     "engines": {
-        "vscode": "^1.146.0"
+        "vscode": "^1.150.0"
     },
     "categories": [
         "Programming Languages"
@@ -188,10 +188,10 @@
         "deploy": "vsce publish"
     },
     "devDependencies": {
-        "@types/node": "^26.6.11",
-        "@types/vscode": "^1.146.0",
+        "@types/node": "^26.6.12",
+        "@types/vscode": "^1.150.0",
         "@vitest/coverage-v8": "^5.1.2",
-        "@vscode/test-electron": "^3.1.0",
+        "@vscode/test-electron": "^4.0.0",
         "@vscode/vsce": "^4.1.1",
         "esbuild": "^0.28.2",
         "jsonc-parser": "^3.3.1",
