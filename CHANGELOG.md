@@ -3,6 +3,14 @@
 All notable changes to this project will be documented in this file.
 
 
+
+## [v0.2.1] - 2026-12-23
+
+### 🐛 Bug Fixes
+
+- auto-fix engines.vscode on Dependabot pull_request events too (#73) ([799cc30](https://github.com/Dev-kitx/vscode-npm-play/commit/799cc306f4fba0402a4d77aeae86b9e863a796e8)) by @aakashbasa
+- use 'dependabot' prefix without slash in head_ref check (#75) ([c5f5e17](https://github.com/Dev-kitx/vscode-npm-play/commit/c5f5e17526e03ebb0bb57dfc62483aee8085c703)) by @aakashbasa
+
 ## [v0.2.0] - 2026-12-14
 
 ### ✨ Features
